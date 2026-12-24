@@ -484,6 +484,26 @@ class BackupTest(SiteTest):
         self.assertEqual(self.backup('--remote', 'mydrive:lake')[0], 2)
         self.assertEqual([p.name for p in self.home.glob('.backup-tmp-*')], [])
 
+    def test_manifest_describes_the_snapshot_even_if_a_writer_commits(self):
+        snapshot = backup_gdrive.sqlite_snapshot_and_zstd
+
+        def write_before_copy(source, target, **kwargs):
+            if source == self.lake:
+                with closing(sqlite3.connect(source)) as db, db:
+                    db.execute("INSERT INTO harness_artifacts "
+                               "(harness, host, artifact_kind, name, content_sha256, source_origin) "
+                               "VALUES ('demo','host','note','late','late','test')")
+            return snapshot(source, target, **kwargs)
+
+        with mock.patch.object(backup_gdrive, 'sqlite_snapshot_and_zstd', write_before_copy):
+            code, _, err = self.backup('--remote', 'mydrive:lake')
+        self.assertEqual(code, 0, err)
+        folder = self.remote / 'mydrive/lake'
+        counts = json.loads((folder / 'manifest.json').read_text())['lake_counts']
+        with closing(sqlite3.connect(folder / 'session-lake.sqlite.zst')) as copied:
+            self.assertEqual(copied.execute("SELECT name FROM harness_artifacts WHERE name='late'").fetchone(), ('late',))
+            self.assertEqual(counts['harness_artifacts'], copied.execute('SELECT count(*) FROM harness_artifacts').fetchone()[0])
+
 
 class IngestTest(SiteTest):
     def ingest(self, *argv):

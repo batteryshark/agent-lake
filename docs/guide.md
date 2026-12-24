@@ -59,7 +59,17 @@ the original host mappings and exclusions. Keep private settings outside the che
 import tools require separate software and configuration. For `python3 -B -m lake.archive.backup_gdrive`, use
 a fresh remote folder for every backup: an interrupted upload to a reused destination
 can leave a mixture of old and new files. Verify the manifest and restore before relying
-on a backup.
+on a backup. The manifest counts describe the copied lake. Each ACap archive is
+snapshotted separately, so files can reflect different points in time.
+
+For a restore drill, use an isolated home and a fresh directory. Restore the
+site's host mappings and exclusions there and point all paths at the drill copies.
+Check each compressed file's size
+and SHA-256 against `manifest.json` before decompressing. Check the uncompressed
+sizes, run `PRAGMA integrity_check` on each database and compare the lake's row
+counts with `lake_counts`. Rebuild search from the restored lake and check a known
+recent decision. Repeat sync with the restored archives and check for unexpected
+duplicates. Keep the original files intact until the restored copy passes these checks.
 
 ## Check a draft
 

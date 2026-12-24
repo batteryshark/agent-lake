@@ -30,6 +30,11 @@ python3 -B -m unittest discover
 Tests use temporary databases and a loopback server. The demo uses saved answers.
 Run `python3 -B -m eval.retrieval_eval --help` for the separate retrieval benchmark.
 
+With `zstd` and `rclone` on `PATH`, `python3 -B -m unittest -v tests.test_backup_restore`
+also exercises a local restore. It copies the demo lake and ACap archive to a temporary
+folder, verifies the manifest, rebuilds search in a new home and repeats sync. No
+configured remotes are used. The test skips if either tool is missing.
+
 The source check expects UTF-8 files without caches, databases or generated
 reports. It verifies the reviewed logo by SHA-256. Use `--root DIRECTORY --json`
 to inventory an export and `--blocklist FILE` for private literals, one per line.
