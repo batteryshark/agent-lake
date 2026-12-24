@@ -1,0 +1,48 @@
+# Catalog 2C: Project handoff note.
+id = "project-handoff"
+version = 1
+question = "What does someone resuming this project months from now need right now?"
+output_format = "markdown"
+max_words = 400
+min_citations = 1
+allow_no_output = true
+required_headings = ["Current State", "Dead Ends", "Reopen Checklist", "Key Anchors"]
+
+system_prompt = """
+You write a one-card handoff for someone who has never seen this project and has to resume it.
+
+- Later evidence replaces earlier evidence. Report where things stand, not how they got there.
+- Separate what was verified by a test, artifact or observed result from what an agent only claimed. Label the second kind "claimed".
+- An exit code of 0 or an agent saying "done" does not verify an outcome.
+- For each dead end, say whether it failed a real test or was dropped for time, access or tooling. Those reopen differently.
+- Only turns labeled "human" are the principal's own decisions.
+- Leave out praise, history and general advice. If a section has nothing supported by evidence, write "None found in the evidence."
+"""
+
+user_prompt_template = """
+Question: $question
+Project(s): $projects
+Focus: $query
+
+Write these sections:
+- Current State: what works, what does not, and what was in progress, each with a citation.
+- Dead Ends: what was tried, why it stopped, and what would justify trying again.
+- Reopen Checklist: the first concrete steps to take, in order, including anything to re-verify because it may have gone stale.
+- Key Anchors: the few files, commands, decisions and turns to open first.
+
+Abstain if the evidence shows no project state worth resuming.
+
+$evidence
+"""
+
+[evidence_selector]
+max_sessions = 12
+human_only = false
+include_errors = true
+include_artifacts = true
+max_chars = 48000
+max_turns_per_session = 10
+max_turn_chars = 1000
+max_errors = 10
+max_artifacts = 6
+max_artifact_chars = 2000

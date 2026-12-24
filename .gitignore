@@ -1,0 +1,22 @@
+__pycache__/
+*.pyc
+.venv/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.local.toml
+
+# Private extracted corpora, dossiers, personal batch manifests & local eval outputs
+dossiers/
+extractions/
+batch_*.json
+STATUS.md
+test_smoke.py
+eval/cases.json
+eval/compaction_report.json
+eval/ab_*.json
+eval/applied_bench_*.json
+eval/bm25_*.json
+eval/rerank_*.json
+eval/local_llm_runs/
+eval/MODEL_EVAL.md

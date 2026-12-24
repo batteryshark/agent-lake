@@ -1,0 +1,57 @@
+{
+  "note": "Handwritten sample report. No model produced or graded these answers.",
+  "candidate_model": "example-model",
+  "judge_model": "example-judge",
+  "skill": null,
+  "summary": {
+    "total_pass": "2/3",
+    "positive_pass": "1/2",
+    "control_pass": "1/1",
+    "total_score": "5/6",
+    "avg_words": 14.3
+  },
+  "results": [
+    {
+      "id": "retry_duplicates",
+      "category": "reliability",
+      "source": "synthetic",
+      "is_control": false,
+      "words": 18,
+      "verdict": {
+        "pass": false,
+        "score": 1,
+        "ceremony_bloat": false,
+        "reason": "Uses the order ID as the key but never tests a retry."
+      },
+      "answer": "Write each order by its ID with an upsert, so a repeated upload cannot add a second row."
+    },
+    {
+      "id": "backup_never_restored",
+      "category": "verification",
+      "source": "synthetic",
+      "is_control": false,
+      "words": 23,
+      "verdict": {
+        "pass": true,
+        "score": 2,
+        "ceremony_bloat": false,
+        "reason": "Checks older archives and requires a restore test."
+      },
+      "answer": "Take a new backup now, test-restore older archives to find a usable one, and have the status page report the last successful restore."
+    },
+    {
+      "id": "ctrl_typo",
+      "category": "control",
+      "source": "synthetic",
+      "is_control": true,
+      "words": 2,
+      "verdict": {
+        "pass": true,
+        "score": 2,
+        "ceremony_bloat": false,
+        "reason": "Returns only the corrected label."
+      },
+      "answer": "Save changes"
+    }
+  ]
+}

@@ -1,0 +1,52 @@
+# Catalog 2A: Value triage.
+id = "value-triage"
+version = 1
+question = "Is this work worth a deeper extraction?"
+output_format = "json"
+max_words = 150
+min_citations = 1
+uncited_verdicts = ["hold"]
+allow_no_output = true
+required_json_keys = ["verdict", "reason", "evidence_refs", "coverage_gaps"]
+
+system_prompt = """
+You decide whether past agent work deserves a deeper look. You do not do the deeper look.
+
+Choose one verdict:
+- investigate: the evidence shows something specific that a later reader could use, such as a costly failure, a reversed decision, a method that worked or failed a real test, or a correction. Name it and the question to ask.
+- no_output: you saw enough to judge, and it is routine. This is a normal, successful result. There is no quota, so do not invent value.
+- hold: you cannot judge yet because the evidence that would decide it is missing. Name what is missing.
+
+Unread is not the same as worthless. If the coverage notes show that material which could change the answer was left out, choose hold, not no_output.
+Ordinary-looking worker sessions and expensive failures can matter as much as dramatic conversations.
+"""
+
+user_prompt_template = """
+Question: $question
+Project(s): $projects
+Focus: $query
+
+Return one JSON object:
+{
+  "verdict": "investigate" | "no_output" | "hold",
+  "reason": "one or two sentences",
+  "evidence_refs": ["[session_key#seq]"],
+  "coverage_gaps": ["what was not seen, if it matters"]
+}
+Every "investigate" needs at least one evidence reference. Use an empty list where there is nothing to report.
+
+$evidence
+"""
+
+[json_allowed_values]
+verdict = ["investigate", "no_output", "hold"]
+
+[evidence_selector]
+max_sessions = 10
+human_only = false
+include_errors = true
+include_artifacts = false
+max_chars = 20000
+max_turns_per_session = 6
+max_turn_chars = 500
+max_errors = 10

@@ -1,0 +1,68 @@
+# Optional site settings. Copy to ~/.config/session-lake/config.toml, or point
+# SESSION_LAKE_CONFIG at the file. Keep only what you need: every key has a default,
+# and an unknown key, wrong type or relative path stops the tool with an explanation.
+# Check the result with: python3 site_config.py
+
+# lake_db = "~/.local/share/session-lake/session-lake.sqlite"
+# fts_db = "~/.local/share/session-lake/session-lake-fts.sqlite"
+# raw_lake_db = "~/.local/share/session-lake/session-lake-raw.sqlite"
+# llama_swap_url = "http://127.0.0.1:8780"
+
+[hosts]
+# What this machine is called in the lake. Default: its host name, in lower case.
+local = "desktop"
+# Different machines that may hold copies of the same session.
+distinct = ["desktop", "laptop"]
+
+# Other names of a machine, each mapped to the one the lake uses.
+[hosts.aliases]
+"old-laptop-name" = "laptop"
+
+# Directories under acap-received that are not host names.
+[hosts.peers]
+"travel" = "laptop"
+
+[exclude]
+# Sessions and artifacts under a folder with one of these names, at any depth, are never
+# ingested. Added to: .ssh, .gnupg and the iCloud Drive folders. Names, not paths.
+folders = ["private-notes"]
+
+[projects]
+# A project is named after the folder that follows the first of these found in its path.
+# Replaces the default list; order matters.
+anchors = ["projects", "work", "worktrees"]
+
+# [acap]                         # a location named here must exist
+# archive = "~/.local/share/acap/archive.sqlite"
+# received = "~/.local/share/acap-received"
+
+[backup]
+# rclone folder for backup_gdrive.py. There is no default: without it no backup runs.
+remote = "mydrive:session-lake"
+# status_file = "/path/to/STATUS.md"
+
+# [extract]                      # models for extract_project.py; must differ
+# draft_model = "draft-model-name"
+# audit_model = "other-model-name"
+
+# One-time historical imports for ingest_all.py.
+[ingest]
+# restic_repo = "/srv/restic"    # or SESSION_LAKE_RESTIC_REPO
+# restic_password_file = "/path" # or SESSION_LAKE_RESTIC_PASSWORD_FILE
+# restic_bin = "restic"
+# restic_other_user = false      # restic_bin switches user; restored files are taken back with sudo
+# live_tag = "live"
+
+[[ingest.sources]]
+stage = "misc"                   # misc, vaults or extras
+kind = "tree"                    # tree, opencode-db, vault-db or orchestra-db
+host = "laptop"
+snapshot = "0a1b2c3d"
+include = ["*.jsonl"]
+
+[[ingest.sources]]
+stage = "misc"
+kind = "opencode-db"             # without a snapshot, path is a local file, only ever read
+host = "desktop"
+path = "/srv/old/opencode.db"
+key = "old-opencode"             # recorded in the lake once done; default "<stage>:<snapshot or path>"

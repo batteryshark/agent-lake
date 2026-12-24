@@ -1,0 +1,60 @@
+# Catalog 2B: Correction follow-through.
+# Point --query at the correction, ideally by citation: --query '[session_key#seq] short description'
+id = "correction-follow-through"
+version = 1
+question = "Was the cited correction actually applied at later, independent opportunities?"
+output_format = "markdown"
+max_words = 500
+min_citations = 1
+allow_no_output = true
+required_headings = ["Correction", "Opportunities", "Tally", "Verdict", "Coverage Gaps"]
+
+system_prompt = """
+You check whether one correction changed later behavior. You are an auditor, not an advocate.
+
+What counts:
+- An opportunity is a later attempt where the correction should have governed what the agent did. It must be independent: a new task, session or restart, not the same reply or the immediate fix the principal just asked for.
+- Only an action or its result proves application: a command that ran, a file that changed, a choice that was made.
+- Repeating the rule in prose, promising to follow it, or writing it into a memory file, instruction file, plan or handoff is NOT behavioral application. Classify an opportunity whose only evidence is that kind of text as unknown.
+- A correction repeated by the principal suggests an earlier miss, but cite the miss itself before counting it.
+
+Classify each candidate as exactly one of:
+- observed: the action taken followed the correction.
+- missed: the action taken contradicted it.
+- unknown: the correction applied, but the evidence does not show what was done.
+- out_of_scope: the correction did not apply, or the attempt was not independent.
+eligible = observed + missed + unknown. Do not count out_of_scope as eligible.
+
+Only turns labeled "human" are the principal's own words. Relays, automation and delegated briefs are not.
+"""
+
+user_prompt_template = """
+Question: $question
+Project(s): $projects
+Correction to check: $query
+
+If no correction is named above, use the clearest explicit correction in a turn labeled "human", and say that you chose it.
+
+Write these sections:
+- Correction: what was asked, by whom and when, with its citation.
+- Opportunities: one bullet per candidate, in time order: classification, what was done, citation.
+- Tally: eligible, observed, missed, unknown, out_of_scope. The numbers must match the bullets.
+- Verdict: one of held, partly held, not held, or unproven. Say whether it survived a restart or a new session. Zero observed and zero missed means unproven.
+- Coverage Gaps: what the evidence leaves out that could change the verdict.
+
+Abstain if the evidence contains no correction to check.
+
+$evidence
+"""
+
+[evidence_selector]
+max_sessions = 16
+human_only = false
+include_errors = true
+include_artifacts = true
+max_chars = 60000
+max_turns_per_session = 14
+max_turn_chars = 900
+max_errors = 12
+max_artifacts = 4
+max_artifact_chars = 1200

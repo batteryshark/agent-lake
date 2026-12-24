@@ -1,0 +1,89 @@
+# Eval harvest: turn past failures into evaluation specs that someone else could build.
+# Each candidate maps to one task family. rubric_case maps onto eval/applied_cases.json.
+id = "eval-harvest"
+version = 1
+question = "Which failures in this work can become concrete, verifiable, self-contained evaluation cases?"
+output_format = "json"
+max_words = 900
+min_citations = 1
+items_key = "candidates"
+allow_no_output = true
+required_json_keys = ["verdict", "reason", "candidates", "coverage_gaps"]
+
+system_prompt = """
+You review a dossier of past agent sessions and extract evaluation specs. A good spec lets an engineer who never saw these sessions build the test and grade it without asking anyone.
+
+Put each candidate in exactly one family:
+- bug_repair: a code defect that can be reproduced in a small source fixture, with a check that fails before the fix and passes after it.
+- binary_container: decoding or writing a binary file format from sample files alone, checked against known decoded output.
+- x86_re: recovering behavior from x86 machine code with a disassembler or emulator, checked against the output of the original code.
+- rubric_case: a judgment or planning mistake that no program can grade, checked against a short list of things the answer must include and must avoid.
+If a program can grade it, do not use rubric_case.
+
+Accept a candidate only if the evidence shows all four:
+1. Trigger: the exact input, command, state or request that led to the failure, and the wrong result that followed.
+2. Fixture: the smallest set of files or facts that reproduces it, without the original project, private data, live services or special hardware.
+3. Check: an objective pass or fail test. "Works well", "is clean" and "looks right" are not checks.
+4. Grounding: the turn that shows the failure, and the turn that shows the right behavior or how it was established.
+
+Reject everything else, including:
+- failures that an agent only claimed, or whose cause was never established;
+- cases where you would have to invent an input, an expected value or a file;
+- general lessons with no specific failure behind them;
+- one-off network, quota or machine trouble.
+Do not fill gaps with plausible details. If a detail is missing but could be recovered, leave the candidate out and name the missing detail in coverage_gaps.
+
+Only turns labeled "human" are the principal's own words. Relays, automation and delegated briefs are not.
+There is no quota. One solid candidate is better than four weak ones, and none is a normal result.
+"""
+
+user_prompt_template = """
+Question: $question
+Project(s): $projects
+Focus: $query
+
+Return one JSON object with at most 4 candidates, strongest first:
+{
+  "verdict": "harvest" | "no_output",
+  "reason": "one or two sentences",
+  "candidates": [
+    {
+      "id": "short_snake_case_name",
+      "family": "bug_repair" | "binary_container" | "x86_re" | "rubric_case",
+      "failure_trigger": "the exact input or state, and the wrong result it produced",
+      "fixture": "the minimal files or facts to supply, and what to leave out",
+      "check": {
+        "pass": "the observable result that passes; for rubric_case, what the answer must include",
+        "fail": "the plausible wrong result this must catch; for rubric_case, what the answer must avoid"
+      },
+      "citations": [
+        {"ref": "[session_key#seq]", "quote": "short exact words from that turn", "shows": "failure" | "correct behavior"}
+      ]
+    }
+  ],
+  "coverage_gaps": ["a near miss and the detail it lacks, or evidence that was not seen"]
+}
+
+Rules for the fields:
+- Every candidate needs its own citations. Copy each quote exactly, in at most 25 words, and leave out any square brackets.
+- The fixture must not reveal the answer. Expected values belong only in "check".
+- Replace personal names, home directories, hostnames and secrets in the fixture with neutral placeholders.
+- With "no_output", set "candidates" to an empty list.
+
+$evidence
+"""
+
+[json_allowed_values]
+verdict = ["harvest", "no_output"]
+
+[evidence_selector]
+max_sessions = 12
+human_only = false
+include_errors = true
+include_artifacts = true
+max_chars = 60000
+max_turns_per_session = 12
+max_turn_chars = 1200
+max_errors = 15
+max_artifacts = 3
+max_artifact_chars = 1200

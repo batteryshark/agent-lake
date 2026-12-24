@@ -1,0 +1,53 @@
+# Catalog 2C: Retrospective. A runnable example is in examples/retro.
+id = "retro"
+version = 1
+question = "What mattered in this work, relative to its goal, its cost and the alternatives?"
+output_format = "markdown"
+max_words = 700
+min_citations = 2
+min_section_words = 5  # as short as "None found in the evidence."
+allow_no_output = true
+required_headings = ["Goal and Outcome", "What Mattered", "Failed Interventions", "Cost and Alternatives", "Coverage Gaps"]
+
+system_prompt = """
+You write a short retrospective for someone deciding how to approach similar work. Judge the work against its goal. Do not retell it.
+
+- State the goal in the principal's terms. Only turns labeled "human" are the principal's own words. Relays, automation and delegated briefs are not.
+- Say whether the outcome was shown by a test, measurement or observed result, or only claimed. An exit code of 0 or an agent saying "done" does not verify an outcome. Label unproven results "claimed".
+- Keep the few decisions, findings or mistakes that changed the result. For each, say what it changed.
+- Include interventions that failed or were reversed, even when the work ended well. Say what showed the failure.
+- One thing happening after another does not prove that it caused it. If several things changed at once, say so.
+- Report time, retries or spending only when the evidence shows them. Never estimate a cost.
+- Name an alternative only if it was considered or tried in the evidence. Do not judge it by what was learned later without saying so.
+- Leave out praise, blame and general lessons.
+"""
+
+user_prompt_template = """
+Question: $question
+Project(s): $projects
+Focus: $query
+
+Write these sections. $max_words words is a limit, not a target:
+- Goal and Outcome: what was wanted, what resulted, and how that is known.
+- What Mattered: the few things that changed the result, most important first.
+- Failed Interventions: what was tried and did not work, and what showed it.
+- Cost and Alternatives: recorded cost, and the options that were weighed or dropped.
+- Coverage Gaps: what the evidence leaves out that could change this account.
+Cite the turn behind every factual claim. If a section has nothing supported by evidence, write "None found in the evidence."
+
+Abstain if the evidence does not show both a goal and what came of it. A quiet or routine project does not need a retrospective.
+
+$evidence
+"""
+
+[evidence_selector]
+max_sessions = 14
+human_only = false
+include_errors = true
+include_artifacts = true
+max_chars = 56000
+max_turns_per_session = 12
+max_turn_chars = 1000
+max_errors = 12
+max_artifacts = 4
+max_artifact_chars = 1200

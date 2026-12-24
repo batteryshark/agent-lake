@@ -1,0 +1,18 @@
+#!/bin/sh
+# Runs straight from the checkout. Set LAKE_PYTHON to use a Python other than python3.
+set -eu
+PYTHON="${LAKE_PYTHON:-python3}"
+if ! ROOT=$("$PYTHON" -B -c 'import pathlib, sys
+if sys.version_info < (3, 11):
+    sys.exit(1)
+print(pathlib.Path(sys.argv[1]).resolve().parents[1])' "$0"); then
+  echo "lake: needs Python 3.11 or newer; set LAKE_PYTHON to its path" >&2
+  exit 2
+fi
+export PYTHONDONTWRITEBYTECODE=1
+case "${1:-}" in
+  sync)     shift; exec "$PYTHON" "$ROOT/sync_lake.py" "$@" ;;
+  workload) shift; exec "$PYTHON" "$ROOT/run_workload.py" "$@" ;;
+  bench)    shift; exec "$PYTHON" "$ROOT/eval/applied_bench.py" "$@" ;;
+  *)        exec "$PYTHON" "$ROOT/lake_cli.py" "$@" ;;
+esac
