@@ -142,11 +142,15 @@ Scores from other suites are not comparable.
 Save the original case file with each report. New reports record a fingerprint
 of the prompt, control flag and grading criteria for each ID. A changed case
 or a missing fingerprint on just one side stops the comparison. Two older
-reports can still be compared by ID; check their case files yourself.
+reports can still be compared by ID with a warning; check their case files
+and judge settings yourself. A missing judge name leaves the result undecided.
 
 `pass` must agree with the score: only 2 passes. An unreadable or contradictory
 judge response counts as a failure until reviewed, and the comparison stays
-`MIXED / INVESTIGATE`. A change of judge also prevents a decision. To retry
+`MIXED / INVESTIGATE` even if only one report includes the unreadable case.
+New reports fingerprint the judge name, normalized endpoint, instructions
+and request settings. A change prevents a decision or retry. You still need
+to check for server-side changes behind the same model name. To retry
 only unreadable judgments, use `--rejudge-errors REPORT --cases CASES
 --judge-model ORIGINAL_JUDGE` with the original endpoint settings. This sends
 saved answers to the judge and replaces the report on success. It requires

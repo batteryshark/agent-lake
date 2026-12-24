@@ -193,7 +193,7 @@ class CompareTests(TempDirTestCase):
 
     def test_untrustworthy_comparisons_warn(self):
         ctrl = row('ctrl', 2, control=True)
-        self.assertEqual(ab.compare_reports(*self.KEEP)['warnings'], [])
+        self.assertIn('without fingerprints', ' '.join(ab.compare_reports(*self.KEEP)['warnings']))
         result = ab.compare_reports(
             report(row('a', 0, reason='judge_parse_error: bad'), ctrl),
             report(row('a', 2), ctrl, judge='another', model='bigger', skill='s.md'))
@@ -207,6 +207,20 @@ class CompareTests(TempDirTestCase):
         good = report(row('a', 2))
         for pair in [(bad, good), (good, bad), (bad, bad)]:
             self.assertEqual(ab.compare_reports(*pair)['verdict'], ab.MIXED)
+        extra = row('z', 0, control=True, reason='judge_parse_error: unreadable')
+        result = ab.compare_reports(report(row('a', 0)), report(row('a', 2), extra))
+        self.assertEqual(result['verdict'], ab.MIXED)
+        self.assertEqual(result['cases_compared'], 1)
+        self.assertIn('unreadable in the variant: z', ' '.join(result['warnings']))
+
+    def test_unknown_or_changed_judge_blocks_adoption(self):
+        before, after = self.KEEP
+        for changes in [({'judge_model': None}, {'judge_model': None}),
+                        ({'judge_sha256': 'a' * 64}, {'judge_sha256': 'b' * 64}),
+                        ({}, {'judge_sha256': 'b' * 64})]:
+            result = ab.compare_reports(before | changes[0], after | changes[1])
+            self.assertEqual(result['verdict'], ab.MIXED)
+            self.assertIn('judge', result['verdict_reason'])
 
     def test_saved_false_does_not_become_a_pass(self):
         saved = row('a', 0, passed='false', control='false', bloat='false')
@@ -335,6 +349,8 @@ class RunnerTests(TempDirTestCase):
                                             'total_score': '4/4', 'avg_words': 2.0})
         self.assertEqual([r['answer'] for r in saved['results']], ['two words'] * 2)
         self.assertEqual(run_main('--compare', self.out, self.out)[0], 0)
+        self.assertNotIn(self.url, self.out.read_text())
+        self.assertEqual(ab.compare_reports(saved, saved)['warnings'], [])
 
     def test_api_key_is_sent_but_never_shown_or_saved(self):
         code, out, err = self.bench('--api-key-env', KEY_VAR)
@@ -421,6 +437,24 @@ class RunnerTests(TempDirTestCase):
             self.assertEqual(code, 2, err)
             self.assertEqual(self.server.seen, [])
             self.assertEqual(self.out.read_bytes(), before)
+
+    def test_rejudge_binds_the_endpoint_and_grading_instructions(self):
+        self.server.judge_reply = 'no verdict'
+        self.assertEqual(self.bench('--no-unload')[0], 0)
+        before = self.out.read_bytes()
+        self.server.seen.clear()
+        for url, system in [(self.url + '/other', ab.JUDGE_SYSTEM), (self.url, 'different rubric')]:
+            with mock.patch.object(ab, 'JUDGE_SYSTEM', system):
+                code, _, err = run_main('--cases', self.cases, '--judge-model', 'judge', '--base-url', url,
+                                        '--rejudge-errors', self.out)
+            self.assertEqual(code, 2, err)
+            self.assertEqual(self.server.seen, [])
+            self.assertEqual(self.out.read_bytes(), before)
+        self.server.judge_reply = ParseJudgeJsonTests.GOOD
+        code, _, err = run_main('--cases', self.cases, '--judge-model', 'judge', '--base-url', self.url + '/v1/',
+                                '--rejudge-errors', self.out, '--no-unload')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.paths(), ['/v1/chat/completions'] * 2)
 
     def test_invalid_case_sets_send_nothing(self):
         for value in [[], [self.CASES[0]] * 2, [self.CASES[0] | {'must_avoid': 'two'}],

@@ -43,6 +43,7 @@ CANDIDATE_SYSTEM_BASE = (
     "Answer directly and concretely within any requested word limit."
 )
 
+JUDGE_MAX_TOKENS = 4096
 JUDGE_SYSTEM = """You are a strict, skeptical blind evaluator grading an engineering response against a rubric.
 You do NOT know which model produced the answer or whether any skill was injected.
 
@@ -94,10 +95,7 @@ def add_auth(req: urllib.request.Request, api_key: str | None) -> None:
         req.add_unredirected_header("Authorization", f"Bearer {api_key}")
 
 
-def post_chat(
-    base_url: str, model: str, system: str, user: str, max_tokens: int = 800, api_key: str | None = None,
-) -> tuple[str, float]:
-    t0 = time.monotonic()
+def chat_body(model: str, system: str, user: str, max_tokens: int) -> dict[str, Any]:
     body: dict[str, Any] = {
         "model": model,
         "temperature": 0.0,
@@ -109,7 +107,20 @@ def post_chat(
     }
     if "glimmer" in model.lower():
         body["reasoning_effort"] = "low"
-    payload = json.dumps(body).encode("utf-8")
+    return body
+
+
+def judge_digest(base_url: str, model: str) -> str:
+    """Identify client-side grading settings without storing URLs or authorization headers."""
+    settings = chat_body(model, JUDGE_SYSTEM, "", JUDGE_MAX_TOKENS)
+    return hashlib.sha256(json.dumps([server_root(base_url), settings], sort_keys=True).encode()).hexdigest()
+
+
+def post_chat(
+    base_url: str, model: str, system: str, user: str, max_tokens: int = 800, api_key: str | None = None,
+) -> tuple[str, float]:
+    t0 = time.monotonic()
+    payload = json.dumps(chat_body(model, system, user, max_tokens)).encode("utf-8")
     req = urllib.request.Request(
         f"{server_root(base_url)}/v1/chat/completions",
         data=payload,
@@ -181,18 +192,22 @@ def parse_judge_json(raw: str) -> dict[str, Any]:
     return _verdict(json.loads(cleaned))
 
 
-def judge_answer(
-    base_url: str, judge_model: str, case: dict[str, Any], answer: str, api_key: str | None,
-) -> tuple[dict[str, Any], float]:
-    """Return (verdict, seconds). An unreadable verdict fails the case and can be retried with --rejudge-errors."""
-    judge_user = (
+def judge_prompt(case: dict[str, Any], answer: str) -> str:
+    return (
         f"CASE ID: {case['id']} (control={case['is_control']})\n"
         f"TASK PROMPT:\n{case['prompt']}\n\n"
         f"MUST INCLUDE:\n- " + "\n- ".join(case["must_include"]) + "\n\n"
         "MUST AVOID:\n- " + "\n- ".join(case["must_avoid"]) + "\n\n"
         f"CANDIDATE ANSWER:\n{answer}\n"
     )
-    raw, seconds = post_chat(base_url, judge_model, JUDGE_SYSTEM, judge_user, max_tokens=4096, api_key=api_key)
+
+
+def judge_answer(
+    base_url: str, judge_model: str, case: dict[str, Any], answer: str, api_key: str | None,
+) -> tuple[dict[str, Any], float]:
+    """Return (verdict, seconds). An unreadable verdict fails the case and can be retried with --rejudge-errors."""
+    raw, seconds = post_chat(base_url, judge_model, JUDGE_SYSTEM, judge_prompt(case, answer),
+                             max_tokens=JUDGE_MAX_TOKENS, api_key=api_key)
     try:
         return parse_judge_json(raw), seconds
     except ValueError as exc:
@@ -251,6 +266,8 @@ def _cases_by_id(report: Any, side: str) -> dict[str, dict[str, Any]]:
     try:
         if not isinstance(report["results"], list) or not report["results"]:
             raise ValueError("expected at least one result")
+        if "judge_sha256" in report and not re.fullmatch(r"[0-9a-f]{64}", report["judge_sha256"]):
+            raise ValueError("invalid judge fingerprint")
         for r in report["results"]:
             if not isinstance(r["id"], str) or not r["id"].strip():
                 raise ValueError("expected a case id")
@@ -349,26 +366,35 @@ def compare_reports(baseline: dict[str, Any], variant: dict[str, Any]) -> dict[s
         only = [i for i in mine if i not in other]
         if only:
             warnings.append(f"left out {len(only)} case(s) found only in the {side}: {', '.join(only)}")
-        unread = [i for i in shared if mine[i]["reason"].startswith("judge_parse_error:")]
+        unread = [i for i in mine if mine[i]["reason"].startswith("judge_parse_error:")]
         if unread:
             needs_rejudge = True
-            warnings.append(f"the judge's verdict was unreadable in the {side}, so these count as FAIL: "
-                            f"{', '.join(unread)}. Run --rejudge-errors on that report first")
+            warnings.append(f"the judge's verdict was unreadable in the {side}: {', '.join(unread)}. "
+                            "Shared cases with unreadable grades count as FAIL. Retry with --rejudge-errors first")
     if not controls:
         warnings.append("no control cases, so over-triggering on simple tasks was not tested")
     bloated = [i for i in controls if var[i]["bloat"] and not base[i]["bloat"]]
     if bloated:
         warnings.append(f"control case(s) newly flagged for ceremony bloat: {', '.join(bloated)}")
     b_info, v_info = result["baseline"], result["variant"]
-    if b_info["judge_model"] != v_info["judge_model"]:
-        warnings.append("the judge models differ, so the grades are not directly comparable")
+    judge_problem = None
+    if any(not isinstance(name, str) or not name.strip() for name in (b_info["judge_model"], v_info["judge_model"])):
+        judge_problem = "missing judge model"
+    elif b_info["judge_model"] != v_info["judge_model"]:
+        judge_problem = "judge models differ"
+    elif baseline.get("judge_sha256") != variant.get("judge_sha256"):
+        judge_problem = "judge settings differ or one fingerprint is missing"
+    if judge_problem:
+        warnings.append(judge_problem)
+    if "judge_sha256" not in baseline or any(base[i]["case_sha256"] is None for i in shared):
+        warnings.append("comparing without fingerprints for some inputs; verify original cases and judge settings")
     if b_info["model"] != v_info["model"] and b_info["skill"] != v_info["skill"]:
         warnings.append("both the model and the skill differ, so the cause of a change is unclear")
 
     if needs_rejudge:
         verdict, why = MIXED, "rejudge unreadable verdicts before deciding"
-    elif b_info["judge_model"] != v_info["judge_model"]:
-        verdict, why = MIXED, "judge models differ"
+    elif judge_problem:
+        verdict, why = MIXED, judge_problem
     else:
         verdict, why = _decide(result)
     return {"verdict": verdict, "verdict_reason": why, "warnings": warnings, **result}
@@ -472,6 +498,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def case_digest(case: dict[str, Any]) -> str:
     """Bind the input and grading rules without including their text in the report."""
     fields = {k: case[k] for k in ("id", "prompt", "is_control", "must_include", "must_avoid")}
+    fields["judge_prompt"] = judge_prompt(case, "")
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
@@ -502,6 +529,8 @@ def rejudge(args: argparse.Namespace, base_url: str, api_key: str | None) -> boo
     _cases_by_id(report, "saved")
     if report.get("judge_model") != args.judge_model:
         raise BenchError("rejudging requires the original judge model")
+    if report.get("judge_sha256") != judge_digest(base_url, args.judge_model):
+        raise BenchError("cannot verify the original judge endpoint and grading settings")
     # Check the whole batch before sending even the first saved answer.
     pending = []
     for r in report["results"]:
@@ -512,7 +541,7 @@ def rejudge(args: argparse.Namespace, base_url: str, api_key: str | None) -> boo
             raise BenchError(f"missing saved answer for case {r['id']}")
         r["verdict"] = _verdict(r["verdict"])
         r["words"] = len(r["answer"].split())
-        if r["verdict"]["reason"].startswith("judge_parse_error:"):
+        if r["verdict"]["reason"].lstrip().startswith("judge_parse_error:"):
             pending.append(r)
     if not pending:
         print("No unreadable verdicts to rejudge.")
@@ -567,6 +596,7 @@ def run_cases(args: argparse.Namespace, base_url: str, api_key: str | None) -> N
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "candidate_model": args.model,
         "judge_model": args.judge_model,
+        "judge_sha256": judge_digest(base_url, args.judge_model),
         "skill": str(args.skill) if args.skill else None,
         "elapsed_s": round(time.monotonic() - t_all, 1),
         "summary": summary,
