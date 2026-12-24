@@ -74,11 +74,17 @@ class ParseJudgeJsonTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(ab.parse_judge_json(raw), expected)
 
-    def test_missing_fields_fail_the_case(self):
-        self.assertEqual(ab.parse_judge_json('{}'), {'pass': False, 'score': 0, 'ceremony_bloat': False, 'reason': ''})
+    def test_unusable_judgments_require_rejudging(self):
+        for patch in [{'pass': False}, {'pass': ['yes']}, {'score': 3}, {'score': 2.1}, {'score': True},
+                      {'ceremony_bloat': 'maybe'}, {'reason': ' '}, {'reason': ['ok']}]:
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                ab.parse_judge_json(json.dumps(json.loads(self.GOOD) | patch))
+        for raw in ['{}', '[]', '{"pass":true,"score":2}']:
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                ab.parse_judge_json(raw)
 
     def test_string_false_is_not_a_pass(self):
-        verdict = ab.parse_judge_json('{"pass": "false", "score": "1", "ceremony_bloat": "True"}')
+        verdict = ab.parse_judge_json('{"pass": "false", "score": "1", "ceremony_bloat": "True", "reason": "partial"}')
         self.assertEqual((verdict['pass'], verdict['score'], verdict['ceremony_bloat']), (False, 1, True))
 
     def test_malformed_raises(self):
@@ -194,6 +200,31 @@ class CompareTests(TempDirTestCase):
         warnings = '\n'.join(result['warnings'])
         for expected in ('unreadable in the baseline', '--rejudge-errors', 'judge models differ', 'both the model and the skill'):
             self.assertIn(expected, warnings)
+        self.assertEqual(result['verdict'], ab.MIXED)
+
+    def test_parse_errors_never_decide_keep_or_retire(self):
+        bad = report(row('a', 0, reason='judge_parse_error: no response'))
+        good = report(row('a', 2))
+        for pair in [(bad, good), (good, bad), (bad, bad)]:
+            self.assertEqual(ab.compare_reports(*pair)['verdict'], ab.MIXED)
+
+    def test_saved_false_does_not_become_a_pass(self):
+        saved = row('a', 0, passed='false', control='false', bloat='false')
+        result = ab.compare_reports(report(row('a', 0)), report(saved))
+        self.assertEqual(result['pass']['variant'], 0)
+        self.assertEqual(result['control_pass']['out_of'], 0)
+        self.assertEqual(result['ceremony_bloat']['variant'], 0)
+        self.assertEqual(result['verdict'], ab.RETIRE)
+        for bad in [row('a', 4), row('a', 0, passed=True), row('a', 2, control=1)]:
+            with self.subTest(bad=bad), self.assertRaises(ab.BenchError):
+                ab.compare_reports(report(saved), report(bad))
+
+    def test_matching_ids_must_mean_the_same_case(self):
+        original = row('a', 1) | {'case_sha256': 'a' * 64}
+        revised = row('a', 2) | {'case_sha256': 'b' * 64}
+        for other in [revised, original | {'is_control': True}]:
+            with self.assertRaisesRegex(ab.BenchError, 'case a'):
+                ab.compare_reports(report(original), report(other))
 
     def test_output_hides_the_skill_path_and_neutralizes_model_text(self):
         reason = 'uses `x`\n# Heading <b> @someone'
@@ -371,6 +402,44 @@ class RunnerTests(TempDirTestCase):
         self.assertEqual(code, 0, err)
         saved = json.loads(self.out.read_text(encoding='utf-8'))
         self.assertEqual((saved['summary']['total_pass'], saved['candidate_model']), ('2/2', 'cand'))
+        self.server.seen.clear()
+        code, _, err = run_main('--cases', self.cases, '--judge-model', 'judge', '--base-url', self.url,
+                                '--rejudge-errors', self.out)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.server.seen, [])
+
+    def test_rejudge_checks_judge_and_rubric_before_sending_any_answer(self):
+        self.server.judge_reply = ParseJudgeJsonTests.GOOD.replace('"score": 2', '"score": 0')
+        self.assertEqual(self.bench('--no-unload')[0], 0)
+        before = self.out.read_bytes()
+        self.assertIn(b'judge_parse_error', before)
+        changed = self.write('other.json', [self.CASES[0], self.CASES[1] | {'must_include': ['new rule']}])
+        self.server.seen.clear()
+        for cases, judge in [(changed, 'judge'), (self.cases, 'other-judge')]:
+            code, _, err = run_main('--cases', cases, '--judge-model', judge, '--base-url', self.url,
+                                    '--rejudge-errors', self.out)
+            self.assertEqual(code, 2, err)
+            self.assertEqual(self.server.seen, [])
+            self.assertEqual(self.out.read_bytes(), before)
+
+    def test_invalid_case_sets_send_nothing(self):
+        for value in [[], [self.CASES[0]] * 2, [self.CASES[0] | {'must_avoid': 'two'}],
+                      [self.CASES[0] | {'is_control': 'false'}]]:
+            cases = self.write('invalid.json', value)
+            self.assertEqual(self.bench('--cases', cases)[0], 2)
+            self.assertEqual(self.server.seen, [])
+
+    def test_failed_rejudge_save_preserves_original_report(self):
+        self.server.judge_reply = 'no verdict'
+        self.assertEqual(self.bench('--no-unload')[0], 0)
+        original = self.out.read_bytes()
+        self.server.judge_reply = ParseJudgeJsonTests.GOOD
+        with mock.patch.object(Path, 'replace', side_effect=OSError('disk full')):
+            code, _, err = run_main('--cases', self.cases, '--judge-model', 'judge', '--base-url', self.url,
+                                    '--rejudge-errors', self.out)
+        self.assertEqual(code, 2)
+        self.assertIn('cannot save report', err)
+        self.assertEqual(self.out.read_bytes(), original)
 
     def test_models_must_be_named(self):
         for argv, message in [

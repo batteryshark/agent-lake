@@ -139,6 +139,19 @@ count. Check regressions and the simple controls before acting on `KEEP`,
 `MIXED / INVESTIGATE` or `RETIRE / NO GAIN`. The shipped cases are synthetic.
 Scores from other suites are not comparable.
 
+Save the original case file with each report. New reports record a fingerprint
+of the prompt, control flag and grading criteria for each ID. A changed case
+or a missing fingerprint on just one side stops the comparison. Two older
+reports can still be compared by ID; check their case files yourself.
+
+`pass` must agree with the score: only 2 passes. An unreadable or contradictory
+judge response counts as a failure until reviewed, and the comparison stays
+`MIXED / INVESTIGATE`. A change of judge also prevents a decision. To retry
+only unreadable judgments, use `--rejudge-errors REPORT --cases CASES
+--judge-model ORIGINAL_JUDGE` with the original endpoint settings. This sends
+saved answers to the judge and replaces the report on success. It requires
+matching fingerprints. Reports are private files (mode `0600` on Unix).
+
 For live evaluation, `./bin/lake bench --help` describes `--model`, `--judge-model`,
 `--skill` and `--base-url`. Choose an independent judge and explicitly select a trusted
 server; environment variables can point to a paid endpoint. On shared servers pass
