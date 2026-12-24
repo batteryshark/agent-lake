@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Run frozen applied-research cases against a model, then compare two runs.
 
-  applied_bench.py --model my-model --judge-model other-model --out baseline.json
-  applied_bench.py --model my-model --judge-model other-model --skill SKILL.md --out variant.json
-  applied_bench.py --compare baseline.json variant.json --format markdown
+  lake bench --model my-model --judge-model other-model --out baseline.json
+  lake bench --model my-model --judge-model other-model --skill SKILL.md --out variant.json
+  lake bench --compare baseline.json variant.json --format markdown
 
 Works with llama-swap or any OpenAI-compatible endpoint. A second model grades every
 answer without knowing which model wrote it or whether a skill was loaded.
@@ -174,7 +174,7 @@ def judge_answer(
         f"CASE ID: {case['id']} (control={case['is_control']})\n"
         f"TASK PROMPT:\n{case['prompt']}\n\n"
         f"MUST INCLUDE:\n- " + "\n- ".join(case["must_include"]) + "\n\n"
-        f"MUST AVOID:\n- " + "\n- ".join(case["must_avoid"]) + "\n\n"
+        "MUST AVOID:\n- " + "\n- ".join(case["must_avoid"]) + "\n\n"
         f"CANDIDATE ANSWER:\n{answer}\n"
     )
     raw, seconds = post_chat(base_url, judge_model, JUDGE_SYSTEM, judge_user, max_tokens=4096, api_key=api_key)
@@ -389,7 +389,7 @@ def render_comparison(result: dict[str, Any], fmt: str) -> str:
 # Command line
 # ---------------------------------------------------------------------------
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Run the frozen applied-research cases against a model, or compare two runs.")
+    ap = argparse.ArgumentParser(prog="lake bench", description="Run fixed cases against a model or compare two runs.")
     ap.add_argument("--cases", type=Path, default=DEFAULT_CASES)
     ap.add_argument("--model", help="Model to test, by the name your endpoint uses (required for a run)")
     ap.add_argument("--judge-model", help="A different model that grades the answers (required for a run or --rejudge-errors)")
