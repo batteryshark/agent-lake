@@ -100,12 +100,15 @@ def clip(text: str | None, limit: int = 1200) -> str:
 
 
 def one_line(text: str | None, limit: int = 200) -> str:
-    if not text:
-        return ''
-    s = re.sub(r'\s+', ' ', text).strip()
+    return line_preview(text, limit)[0]
+
+
+def line_preview(text: str | None, limit: int) -> tuple[str, bool]:
+    """Return a single line and whether any non-whitespace content was cut."""
+    s = re.sub(r'\s+', ' ', text or '').strip()
     if len(s) <= limit:
-        return s
-    return s[:limit - 1].rstrip() + '…'
+        return s, False
+    return s[:limit - 1].rstrip() + '…', True
 
 
 def normalize_error_sig(err: str | None, output: str | None, exit_code: int | None) -> str:

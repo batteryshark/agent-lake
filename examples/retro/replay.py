@@ -83,9 +83,9 @@ def main() -> int:
         make_lake(db)
         con = rw.open_ro(db)
         try:
-            evidence = {p: rw.build_evidence(con, w.evidence_selector, [p])[0] for p in ('tide-report', 'empty-shell')}
+            evidence = {p: rw.build_evidence(con, w.evidence_selector, [p]) for p in ('tide-report', 'empty-shell')}
             if args.prompt:
-                print('\n\n'.join(rw.render_prompt(w, ['tide-report'], '', evidence['tide-report'])))
+                print('\n\n'.join(rw.render_prompt(w, ['tide-report'], '', evidence['tide-report'].text)))
                 return 0
             for name, project, answer, expected in cases(w.max_words):
                 check = rw.validate_output(con, w, answer, evidence[project])

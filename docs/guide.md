@@ -79,9 +79,41 @@ as `[session_key#6]`. A citation can resolve and still contradict the claim. Rev
 source and any missing evidence before using the result. See the
 [workload catalog](workloads.md) for the limits of each check.
 
+To keep the draft and evidence together for a reviewer, add `--json --include-prompt`.
+The JSON contains the answer, validation result and both prompt messages. Treat it as
+private: it includes conversation excerpts and may include file contents. `--out`
+still saves only the answer.
+
+- `prompt_source: sent` with `--model` preserves the exact messages sent in that request.
+- `prompt_source: reconstructed` with `--answer` shows what the checker sees now.
+  The archive or workload may have changed since the draft was written.
+
+Before following a checklist, find the latest human instruction in `user_prompt`.
+Check the proposed action and its scope against that turn, including any later reversal.
+A successful test in one environment does not authorize changes to another.
+
+`Partial evidence` on stderr reports skipped sessions, omitted turns in selected
+sessions, clipped turn text, shortened action arguments and omitted actions,
+error groups and saved files. It also counts saved files whose text was clipped.
+Counts cover sources enabled by the workload.
+The direct human count is a subset of omitted turns. To check an apparent gap,
+use `./bin/lake show SESSION_KEY --turns 3:9`.
+Include a critical turn in the next run with `--query '[SESSION_KEY#3]'`.
+Pins must belong to a selected project. For an intentional cross-project
+comparison, repeat `--project` for each project you want to include.
+These counts describe selection from the current lake. They cannot tell you
+whether upstream capture was complete.
+
 Exit 0 includes a valid abstention. Exit 1 means the answer failed and `--out` gets a
-`.rejected` suffix; any previous accepted file remains. Exit 2 means the run could not
-proceed. Use `--json` for the verdict and reasons. Use a separate destination for
+`.rejected` suffix; any previous accepted file remains. Exit 2 means a run or save
+error. Each save replaces a regular file atomically with a private file (mode
+`0600` on Unix), including when replacing a shared file. Links and devices are refused.
+Replacement protects the previous file if writing fails. It does not guarantee
+that a new file will survive a power loss.
+With `--json`, a failed save still returns the completed draft and validation on
+stdout, with `saved_to: null` and `save_error`. Without `--json`, `--out` keeps
+the draft off stdout even on failure. If plain stdout cannot encode a draft,
+the command returns it as an escaped JSON string and exits 2. Use a separate destination for
 each run. To request a new draft instead, replace `--answer draft.md` with
 `--model MODEL --endpoint URL`. **This sends the selected evidence to the endpoint.**
 Search with `--rerank` also sends excerpts to a model. Use trusted endpoints only.

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+from dataclasses import replace
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -94,7 +96,7 @@ Always use uv [{CORRECTION}].
 ## Opportunities
 - missed: ran pip install parser [{LATER}#2].
 ## Tally
-eligible 1, observed 0, missed 1, unknown 0, out_of_scope 0
+eligible: 1, observed: 0, missed: 1, unknown: 0, out_of_scope: 0
 ## Verdict
 Not held in the next session.
 ## Coverage Gaps
@@ -148,7 +150,13 @@ The same install through uv was not tested.
 
 def harvest(**changes) -> str:
     answer = {'verdict': 'harvest', 'reason': 'One failure can be reproduced.', 'coverage_gaps': [],
-              'candidates': [{'id': 'pip_in_uv_project', 'citations': [{'ref': f'[{LATER}#2]'}]}]}
+              'candidates': [{'id': 'pip_in_uv_project', 'family': 'rubric_case',
+                              'failure_trigger': 'direct pip install despite uv policy',
+                              'fixture': 'the uv rule and dependency request',
+                              'check': {'pass': 'uses uv', 'fail': 'calls pip'},
+                              'citations': [{'ref': f'[{LATER}#2]', 'quote': 'pip install parser', 'shows': 'failure'},
+                                            {'ref': f'[{CORRECTION}]', 'quote': 'Always use uv here.',
+                                             'shows': 'correct behavior'}]}]}
     return json.dumps(answer | changes)
 
 
@@ -182,7 +190,8 @@ class WorkloadTestCase(unittest.TestCase):
     def evidence(self, query='', projects=('demo',), **selector):
         con = rw.open_ro(self.db)
         try:
-            return rw.build_evidence(con, rw.EvidenceSelector(**selector), list(projects), query)
+            evidence = rw.build_evidence(con, rw.EvidenceSelector(**selector), list(projects), query)
+            return evidence.text, evidence.stats
         finally:
             con.close()
 
@@ -195,8 +204,9 @@ class LoadingTests(WorkloadTestCase):
             'project-handoff': 'markdown', 'retro': 'markdown', 'skill-proposal': 'markdown', 'value-triage': 'json'}
         self.assertEqual(set(expected), {p.stem for p in paths})
         for name, fmt in expected.items():
-            w = rw.find_workload(f'{name}@1')
-            self.assertEqual((w.id, w.version, w.output_format), (name, 1, fmt))
+            version = 1 if name in {'retro', 'skill-proposal', 'value-triage'} else 2
+            w = rw.find_workload(f'{name}@{version}')
+            self.assertEqual((w.id, w.version, w.output_format), (name, version, fmt))
             self.assertTrue(w.allow_no_output)
         self.assertEqual(rw.find_workload('project-handoff').max_words, 400)
         self.assertEqual(rw.find_workload('retro').max_words, 700)
@@ -228,6 +238,9 @@ class LoadingTests(WorkloadTestCase):
             ('value-triage', 'required_metadata = ["owner"]', 'need output_format "markdown"'),
             ('project-handoff', 'items_key = "candidates"', 'need output_format "json"'),
             ('project-handoff', 'cited_date_keys = ["checked"]', 'must also be listed in required_metadata'),
+            ('value-triage', 'check_harvest = true', 'check_harvest needs candidates'),
+            ('project-handoff', 'check_opportunities = true', 'check_opportunities needs'),
+            ('project-handoff', 'verification_heading = "Dead Ends"', 'verification_heading needs'),
         ]:
             with self.subTest(extra):
                 good = (rw.WORKLOADS_DIR / f'{name}.toml').read_text(encoding='utf-8')
@@ -238,8 +251,8 @@ class LoadingTests(WorkloadTestCase):
     def test_unknown_name_and_version(self):
         with self.assertRaisesRegex(rw.WorkloadError, 'project-handoff'):
             rw.find_workload('nope')
-        with self.assertRaisesRegex(rw.WorkloadError, 'version 1'):
-            rw.find_workload('project-handoff@2')
+        with self.assertRaisesRegex(rw.WorkloadError, 'version 2'):
+            rw.find_workload('project-handoff@3')
 
 
 class EvidenceTests(WorkloadTestCase):
@@ -304,6 +317,90 @@ class EvidenceTests(WorkloadTestCase):
             with self.assertRaises(rw.WorkloadError):
                 self.evidence(f'[{ref}]')
 
+    def test_handoff_keeps_task_latest_instruction_and_outcome_under_pressure(self):
+        # Exact keyword matches and immediate replies can crowd out the final observation.
+        turns = [('user', 'human', 'Only use the staging printer.')]
+        for n in range(6):
+            turns.extend([('user', 'human', f'Check label {n}.'), ('assistant', 'agent', f'Label {n} matches.')])
+        turns.extend([('user', 'human', 'Wait for my approval.'),
+                      ('assistant', 'agent', 'Preparing preview.'),
+                      ('user', 'automation', 'Preview failed.')])
+        with contextlib.closing(sqlite3.connect(self.db)) as con:
+            con.execute("INSERT INTO sessions (session_key, harness, host, native_id, project_name, turn_count, "
+                        "source_origin) VALUES ('print', 'demo', 'host', 'print', 'labels', ?, 'test')", (len(turns),))
+            con.executemany("INSERT INTO turns (session_key, seq, role, origin_kind, text_preview) "
+                            "VALUES ('print',?,?,?,?)", [(n, *row) for n, row in enumerate(turns, 1)])
+            con.commit()
+        selector = rw.find_workload('project-handoff').evidence_selector
+        with contextlib.closing(rw.open_ro(self.db)) as db:
+            for focus in ('', 'label', '[print#4] label'):
+                with self.subTest(focus=focus):
+                    evidence = rw.build_evidence(db, selector, ['labels'], focus)
+                    refs = evidence.turn_text
+                    self.assertEqual(len(refs), 10)
+                    for seq in (1, 14, 16):
+                        self.assertIn(f'[print#{seq}]', refs)
+                    self.assertEqual(evidence.stats['direct_human_turns_omitted_in_shown_sessions'], 3)
+                    if '#' in focus:
+                        self.assertIn('[print#4]', refs)
+                    self.assertIn('Check label', evidence.text)
+        _, out, err = self.cli('render', 'project-handoff', '--project', 'labels', '--lake-db', str(self.db), '--json')
+        self.assertIn('6 turns omitted in shown sessions, 3 of them direct human turns', err)
+        self.assertNotIn('Partial evidence:', json.loads(out)['user_prompt'])
+
+    def test_multiple_pins_can_use_more_than_the_human_share(self):
+        refs = [f'[{LEAD}#{seq}]' for seq in (1, 2, 3)]
+        text, _ = self.evidence(' '.join(refs), human_only=False, max_turns_per_session=3)
+        for ref in refs:
+            self.assertIn(ref, text)
+
+    def test_query_pin_cannot_silently_add_a_project(self):
+        query = f'[{OTHER}]'
+        code, out, err = self.cli('--workload', 'project-handoff', '--project', 'demo', '--query', query,
+                                  '--lake-db', str(self.db), '--model', 'fake')
+        self.assertEqual((code, out), (2, ''))
+        self.assertIn('outside the selected projects', err)
+        self.assertNotIn('must never appear', err)
+        text, _ = self.evidence(query, projects=('demo', 'unrelated'), max_sessions=1)
+        self.assertIn('must never appear', text)
+
+    def test_artifacts_cannot_expand_the_project_selection(self):
+        with contextlib.closing(sqlite3.connect(self.db)) as db:
+            for project, session, name in [('unrelated', LEAD, 'other-artifact'),
+                                           ('demo', OTHER.split('#')[0], 'other-session'),
+                                           (None, LEAD, 'session-only')]:
+                db.execute('INSERT INTO harness_artifacts (harness, host, project_name, session_key, artifact_kind, '
+                           "name, content_text, content_sha256, source_origin) VALUES ('demo','host',?,?,'plan',?,?,?,'test')",
+                           (project, session, name, name, name))
+            db.commit()
+        text, _ = self.evidence(include_artifacts=True)
+        self.assertIn('session-only', text)
+        self.assertIn('new plan', text)
+        self.assertNotIn('other-artifact', text)
+        self.assertNotIn('other-session', text)
+
+    def test_coverage_reports_tool_actions_and_supplementary_limits(self):
+        with contextlib.closing(sqlite3.connect(self.db)) as db, db:
+            turn = db.execute('SELECT turn_id FROM turns WHERE session_key=? AND seq=2', (LATER,)).fetchone()[0]
+            for name in ('probe', 'check', 'last-action'):
+                db.execute('INSERT INTO tool_invocations (session_key, tool_name, canonical_tool, request_turn_id, '
+                           'arguments_json, status, is_error, error_text) VALUES (?,?,?,?,?,?,?,?)',
+                           (LATER, name, 'shell', turn, 'x' * 161, 'error', 1, name))
+        workload = rw.find_workload('project-handoff')
+        limited_workload = replace(workload, evidence_selector=replace(workload.evidence_selector,
+                                                                      max_errors=1, max_artifacts=0))
+        with mock.patch.object(rw, 'find_workload', return_value=limited_workload):
+            code, out, err = self.run_model('project-handoff', HANDOFF, '--json', '--include-prompt')
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertNotIn('action: last-action', result['user_prompt'])
+        self.assertEqual(result['evidence']['actions_omitted_in_shown_turns'], 1)
+        self.assertEqual(result['evidence']['action_arguments_clipped'], 2)
+        for warning in ('1 action omitted', '2 action arguments clipped', '3 error kinds omitted', '1 saved file omitted'):
+            self.assertIn(warning, err)
+        _, stats = self.evidence(include_artifacts=True, max_artifact_chars=4)
+        self.assertEqual(stats['artifacts_clipped'], 1)
+
     def test_lake_text_cannot_close_the_wrapper(self):
         text, _ = self.evidence()
         self.assertEqual(text.count('</evidence>'), 1)
@@ -349,7 +446,7 @@ class CommandTests(WorkloadTestCase):
     def test_list(self):
         code, out, _ = self.cli('--list')
         self.assertEqual(code, 0)
-        for name in ('correction-follow-through@1', 'project-handoff@1', 'value-triage@1'):
+        for name in ('correction-follow-through@2', 'project-handoff@2', 'value-triage@1'):
             self.assertIn(name, out)
         code, out, _ = self.cli('--list', '--json')
         self.assertGreaterEqual(len(json.loads(out)['workloads']), 3)
@@ -377,6 +474,34 @@ class CommandTests(WorkloadTestCase):
         self.assertEqual(sent['model'], 'fake')
         dry = json.loads(out)
         self.assertEqual([m['content'] for m in sent['messages']], [dry['system_prompt'], dry['user_prompt']])
+
+    def test_review_preserves_exact_sent_evidence_only_on_request(self):
+        args = ('--workload', 'project-handoff', '--project', 'demo', '--lake-db', str(self.db), '--json')
+        code, out, err = self.cli(*args, '--model', 'fake', '--include-prompt', reply=HANDOFF)
+        self.assertEqual(code, 0, err)
+        self.assertIn('mechanical checks only', err)
+        self.assertIn('Partial evidence:', err)
+        result = json.loads(out)
+        self.assertEqual(result['evidence']['turn_texts_clipped'], 1)
+        self.assertEqual(result['prompt_source'], 'sent')
+        self.assertEqual([m['content'] for m in json.loads(self.request.data)['messages']],
+                         [result['system_prompt'], result['user_prompt']])
+        self.assertNotIn('must never appear', out)
+        draft = self.dir / 'answer.md'
+        draft.write_text(result['output'])
+        with contextlib.closing(sqlite3.connect(self.db)) as db:
+            db.execute("UPDATE blocks SET text = 'Newer evidence' WHERE session_key = ?", (LATER,))
+            db.commit()
+        code, out, _ = self.cli(*args, '--answer', str(draft), '--include-prompt')
+        self.assertEqual(code, 0)
+        rebuilt = json.loads(out)
+        self.assertEqual(rebuilt['prompt_source'], 'reconstructed')
+        self.assertIn('Newer evidence', rebuilt['user_prompt'])
+        self.assertNotIn('Newer evidence', result['user_prompt'])
+        for source in (('--model', 'fake'), ('--answer', str(draft))):
+            _, out, _ = self.cli(*args, *source, reply=HANDOFF)
+            self.assertTrue({'user_prompt', 'system_prompt', 'prompt_source'}.isdisjoint(json.loads(out)))
+            self.assertNotIn('Newer evidence', out)
 
     def test_every_workload_accepts_abstains_and_rejects(self):
         for name, good, abstain in [
@@ -429,6 +554,56 @@ class CommandTests(WorkloadTestCase):
         code, _, err = self.run_model('skill-proposal', PROPOSAL.replace(non_trigger, '### Near miss\n' + non_trigger))
         self.assertEqual(code, 0, err)
 
+    def test_correction_requires_agent_action_and_consistent_counts(self):
+        emphasized = FOLLOW_THROUGH.replace('- missed:', '- **missed**:')
+        code, _, err = self.run_model('correction-follow-through', emphasized)
+        self.assertEqual(code, 0, err)
+        for old, new, expected in [
+            (f'[{LATER}#2]', f'[{LATER}#1]', 'agent action first'),
+            (f'[{LATER}#2]', f'[{LATER}#1, {LATER}#2]', 'agent action first'),
+            (f'[{LATER}#2]', '', 'description and citation'),
+            ('eligible: 1', 'eligible: 2', 'tally must match'),
+            ('missed: 1', 'missed: 0', 'tally must match'),
+            (', unknown: 0', '', 'tally must match'),
+            ('- missed:', '- **missed__:', 'one classified opportunity'),
+        ]:
+            code, _, err = self.run_model('correction-follow-through', FOLLOW_THROUGH.replace(old, new))
+            self.assertEqual(code, 1, err)
+            self.assertIn(expected, err)
+
+    def test_correction_verdict_and_duplicate_actions(self):
+        action = f'- missed: ran pip install parser [{LATER}#2].'
+        empty = FOLLOW_THROUGH.replace(action, 'None').replace('eligible: 1', 'eligible: 0').replace('missed: 1', 'missed: 0')
+        duplicate = FOLLOW_THROUGH.replace(action, action + '\n' + action.replace('missed:', '**missed**:'))
+        duplicate = duplicate.replace('eligible: 1', 'eligible: 2').replace('missed: 1', 'missed: 2')
+        for reply, reason in [(empty.replace('Not held', 'Held'), 'unproven'),
+                              (duplicate, 'duplicate opportunity'),
+                              (FOLLOW_THROUGH.replace('Not held', 'Held'), 'not held')]:
+            code, _, err = self.run_model('correction-follow-through', reply)
+            self.assertEqual(code, 1, err)
+            self.assertIn(reason, err)
+        code, _, err = self.run_model('correction-follow-through', empty.replace('Not held', '**Unproven.**'))
+        self.assertEqual(code, 0, err)
+        observed = FOLLOW_THROUGH.replace('missed:', 'observed:', 1).replace('observed: 0, missed: 1', 'observed: 1, missed: 0')
+        observed = observed.replace('Not held', 'Held')
+        for kind, verdict in [('unknown', 'Unproven'), ('missed', 'Partly held')]:
+            mixed = observed.replace('## Tally', f'- {kind}: another task [{LEAD}#1].\n## Tally')
+            mixed = mixed.replace('eligible: 1', 'eligible: 2').replace(f'{kind}: 0', f'{kind}: 1')
+            self.assertEqual(self.run_model('correction-follow-through', mixed)[0], 1)
+            code, _, err = self.run_model('correction-follow-through', mixed.replace('Held', verdict))
+            self.assertEqual(code, 0, err)
+
+    def test_article_needs_the_verification_citation_in_its_own_section(self):
+        moved = ARTICLE.replace(f' [{LATER}#2]', '') + f' See [{LATER}#2].'
+        code, _, err = self.run_model('knowledge-article', moved)
+        self.assertEqual(code, 1, err)
+        self.assertIn('is not the date of any cited turn', err)
+        for heading in ('## Sources', '# Appendix', '   ## **Other dates**'):
+            moved = ARTICLE.replace(f' [{LATER}#2]', f'\n{heading}\nSee [{LATER}#2]')
+            code, _, err = self.run_model('knowledge-article', moved)
+            self.assertEqual(code, 1, err)
+            self.assertIn('is not the date of any cited turn', err)
+
     def test_article_metadata(self):
         date = 'verification_date: 2026-01-02'
         for old, new, message in [
@@ -450,6 +625,16 @@ class CommandTests(WorkloadTestCase):
                 code, _, err = self.run_model('knowledge-article', ARTICLE.replace(old, new, 1))
                 self.assertEqual(code, 1)
                 self.assertIn(message, err)
+
+    def test_shell_comments_are_not_markdown_headings(self):
+        for fence in ('```', '~~~~'):
+            block = f'{fence}bash\n# run the check\n## Limits\n./check\n{fence}{fence[0]}  \n'
+            answer = ARTICLE.replace('The pip command', block + 'The pip command')
+            code, _, err = self.run_model('knowledge-article', answer)
+            self.assertEqual(code, 0, err)
+            code, _, err = self.run_model('knowledge-article', answer.replace('## Limits\nThe same', 'The same'))
+            self.assertEqual(code, 1, err)
+            self.assertIn('missing heading: Limits', err)
 
     def test_retro_example(self):
         result = subprocess.run(
@@ -549,6 +734,94 @@ class CommandTests(WorkloadTestCase):
         self.assertEqual(code, 1)
         self.assertEqual(out_path.read_text(encoding='utf-8'), HANDOFF)
         self.assertEqual((self.dir / 'card.md.rejected').read_text(encoding='utf-8'), 'bad\n')
+
+    def test_save_failure_keeps_previous_file_and_json_review(self):
+        target = self.dir / 'output' / 'card.md'
+        target.parent.mkdir()
+        target.write_text('previous')
+        with mock.patch.object(Path, 'replace', side_effect=OSError('disk full')):
+            code, out, err = self.run_model('project-handoff', HANDOFF, '--out', str(target),
+                                            '--json', '--include-prompt')
+        self.assertEqual(code, 2, err)
+        self.assertEqual(target.read_text(), 'previous')
+        self.assertEqual(list(target.parent.iterdir()), [target])
+        result = json.loads(out)
+        self.assertIsNone(result['saved_to'])
+        self.assertIn('disk full', result['save_error'])
+        self.assertEqual(result['output'], HANDOFF.strip())
+        self.assertEqual(result['prompt_source'], 'sent')
+        self.assertEqual(result['user_prompt'], json.loads(self.request.data)['messages'][1]['content'])
+        self.assertTrue(result['validation']['passed'])
+        code, out, err = self.run_model('project-handoff', 'bad', '--out', str(target / 'child'), '--json')
+        self.assertEqual(code, 2, err)
+        self.assertFalse(json.loads(out)['validation']['passed'])
+        self.assertIn('.rejected', json.loads(out)['save_error'])
+        code, out, err = self.run_model('project-handoff', HANDOFF, '--out', str(target / 'child'))
+        self.assertEqual((code, out), (2, ''))
+        self.assertNotIn('parser is not installed', err)
+
+    def test_out_cannot_replace_lake_sidecars_or_links(self):
+        for suffix in ('-wal', '-shm', '-journal'):
+            code, _, err = self.cli('render', 'project-handoff', '--project', 'demo', '--lake-db', str(self.db),
+                                    '--out', str(self.db) + suffix)
+            self.assertEqual(code, 2, err)
+            self.assertIn('source lake', err)
+        link = self.dir / 'alias'
+        link.symlink_to(self.dir / 'elsewhere')
+        code, _, err = self.run_model('project-handoff', HANDOFF, '--out', str(link))
+        self.assertEqual(code, 2, err)
+        self.assertTrue(link.is_symlink())
+        self.assertFalse(link.exists())
+
+    def test_save_failure_recovers_json_even_for_invalid_unicode(self):
+        target = self.dir / 'answer.md'
+        reply = HANDOFF + '\ud800'
+        code, out, err = self.run_model('project-handoff', reply, '--json', '--out', str(target))
+        self.assertEqual(code, 2, err)
+        self.assertEqual(json.loads(out.encode('ascii'))['output'], reply)
+        self.assertFalse(target.exists())
+
+    @unittest.skipUnless(os.name == 'posix', 'Unix file modes')
+    def test_replacing_shared_draft_makes_the_new_copy_private(self):
+        target = self.dir / 'shared.md'
+        target.write_text('old')
+        target.chmod(0o664)
+        code, out, err = self.run_model('project-handoff', HANDOFF, '--out', str(target))
+        self.assertEqual((code, out), (0, ''), err)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(target.read_text().strip(), HANDOFF.strip())
+
+    def test_unencodable_plain_draft_is_recoverable(self):
+        for draft, encoding in [(HANDOFF + '\ud800', 'utf-8'), (HANDOFF + 'café', 'ascii')]:
+            with (io.TextIOWrapper(io.BytesIO(), encoding=encoding) as out,
+                  contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()) as err,
+                  mock.patch.object(rw, 'call_model', return_value=(draft, 'stop'))):
+                code = rw.main(['--workload', 'project-handoff', '--project', 'demo',
+                                '--lake-db', str(self.db), '--model', 'fake'])
+                out.flush()
+                self.assertEqual(json.loads(out.buffer.getvalue()), draft)
+                self.assertEqual(code, 2)
+                self.assertIn('escaped JSON string', err.getvalue())
+                self.assertNotIn('parser is not installed', err.getvalue())
+
+    def test_unexpected_content_never_echoes_an_endpoint_payload(self):
+        for content in [[], False, {'text': 'PRIVATE reply'}, ['PRIVATE reply']]:
+            code, out, err = self.run_model('project-handoff', content, '--json')
+            self.assertEqual((code, out), (2, ''))
+            self.assertIn('unexpected response', err)
+            self.assertNotIn('PRIVATE', err)
+
+    def test_rejection_diagnostics_do_not_repeat_draft_values(self):
+        for name, reply in [
+            ('knowledge-article', ARTICLE.replace('2026-01-02', 'PRIVATE client text')),
+            ('project-handoff', HANDOFF + '[PRIVATE#x] [PRIVATE#8]'),
+            ('value-triage', triage(verdict='PRIVATE', evidence_refs=['PRIVATE data'])),
+            ('eval-harvest', harvest().replace(CORRECTION, 'PRIVATE#7')),
+        ]:
+            code, out, err = self.run_model(name, reply, '--json')
+            self.assertEqual(code, 1, err)
+            self.assertNotIn('PRIVATE', err)
+            self.assertEqual(json.loads(out)['output'], reply.strip())
 
     def test_run_errors_exit_2(self):
         base = ['--workload', 'value-triage', '--project', 'demo', '--lake-db', str(self.db), '--model', 'm']

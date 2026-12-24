@@ -1,6 +1,6 @@
 # Catalog 2C: Project handoff note.
 id = "project-handoff"
-version = 1
+version = 2
 question = "What does someone resuming this project months from now need right now?"
 output_format = "markdown"
 max_words = 400
@@ -36,6 +36,7 @@ $evidence
 """
 
 [evidence_selector]
+prefer_session_boundaries = true
 max_sessions = 12
 human_only = false
 include_errors = true

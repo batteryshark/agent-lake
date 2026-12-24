@@ -158,7 +158,7 @@ def scan(root: Path, blocklist: Path | None, *, checkout: bool = False) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, help="scan every entry in this export")
+    parser.add_argument("--root", type=Path, help="scan every export entry, including .git; omit for a source checkout")
     parser.add_argument("--blocklist", type=Path, help="require this private literal list")
     parser.add_argument("--json", action="store_true", help="include every scanned path")
     args = parser.parse_args()
