@@ -1,0 +1,61 @@
+# Catalog 2C: Knowledge article or how-to, with edition metadata.
+id = "knowledge-article"
+version = 1
+question = "What question can a reader now answer, or what procedure can they repeat, and under which conditions?"
+output_format = "markdown"
+max_words = 800
+min_citations = 2
+min_section_words = 5
+allow_no_output = true
+required_headings = ["Question", "Answer", "Verification", "Limits"]
+required_metadata = ["owner", "applicability", "verification_method", "verification_date", "review_trigger", "supersedes"]
+cited_date_keys = ["verification_date"]
+
+system_prompt = """
+You write one reference article for a reader who was not there and will act on it. A confident article that is wrong does more damage than no article.
+
+Write it only if the evidence shows an answer or procedure that was checked by a test, measurement or observed result. Abstain when:
+- the answer is only claimed. An exit code of 0, an agent saying "done", or a plan or note that states it does not verify it;
+- later evidence contradicts the answer and nothing settles which is right;
+- the answer matters only to this one task and no later reader would look it up.
+
+When you do write it:
+- Later verified evidence replaces earlier evidence. Do not present a replaced answer as current.
+- State the conditions the check actually covered. Do not widen them to other versions, platforms or sizes.
+- Leave out any step the evidence does not show. Name the missing step under Limits.
+- Only turns labeled "human" are the principal's own words. Relays, automation and delegated briefs are not.
+"""
+
+user_prompt_template = """
+Question: $question
+Project(s): $projects
+Focus: $query
+
+Fill in the metadata block like this:
+- owner: who maintains the article, if the evidence says so. Otherwise "unassigned". Do not guess a name.
+- applicability: the versions, environment and conditions under which the answer was checked.
+- verification_method: how it was checked, such as the test or measurement.
+- verification_date: the date of the turn that shows the result of that check, copied from the evidence. If that turn has no date, abstain.
+- review_trigger: the change that would make the answer suspect, such as a new version of a named dependency.
+- supersedes: the earlier answer or article this replaces, if the evidence shows one. Otherwise "none known".
+
+Then write these sections:
+- Question: the one question this article answers, as a reader would ask it.
+- Answer: the answer first, then the steps if it is a procedure, each factual claim with its citation.
+- Verification: what was checked, what was observed, and the citation for the result.
+- Limits: where the answer stops applying, what was not tested, and any known failure.
+
+$evidence
+"""
+
+[evidence_selector]
+max_sessions = 14
+human_only = false
+include_errors = true
+include_artifacts = true
+max_chars = 56000
+max_turns_per_session = 12
+max_turn_chars = 1200
+max_errors = 10
+max_artifacts = 5
+max_artifact_chars = 2000

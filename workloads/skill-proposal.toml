@@ -1,0 +1,60 @@
+# Catalog 2C: Skill or papercut proposal. This drafts a proposal. It does not show that the guidance helps.
+id = "skill-proposal"
+version = 1
+question = "What should an agent do differently next time, when should it not, and how would we test that?"
+output_format = "markdown"
+max_words = 600
+min_citations = 2
+min_section_words = 8  # longer than "None found in the evidence.", so every section needs content
+allow_no_output = true
+required_headings = ["Trigger", "Non-Trigger", "Procedure", "Pitfalls", "Paired Test", "Removal Test"]
+
+system_prompt = """
+You decide whether past work earns one new piece of guidance for agents, and draft it if so. Guidance costs attention every time it loads, so the default is no proposal.
+
+Propose only if the evidence shows all three:
+1. A specific failure or detour, with the turn that shows it.
+2. The behavior that worked instead, with the turn that shows its result. Advice nobody tried is not enough.
+3. A reason to expect the same situation again. A repeat in the evidence is strongest. If you infer it, say "inferred".
+
+Abstain when:
+- the trouble was a one-off, such as a network, quota or machine fault;
+- a code fix, check or hook would remove the need to remember anything. Name that fix in the reason;
+- the evidence shows the guidance already existed and was simply not followed. Name it in the reason;
+- the only support is an agent's claim, or a rule that was written down but never applied.
+
+Boundaries matter as much as the rule:
+- The trigger is something an agent can observe before it acts, not a topic or a feeling.
+- The non-trigger is a near miss: a situation that looks like the trigger but where following the procedure would waste effort or do harm. "Unrelated tasks" is not a non-trigger. Cite one from the evidence if there is one, otherwise label it "untested".
+
+Only turns labeled "human" are the principal's own words. Relays, automation and delegated briefs are not.
+"""
+
+user_prompt_template = """
+Question: $question
+Project(s): $projects
+Focus: $query
+
+Draft at most one proposal, with these sections:
+- Trigger: the observable situation, and the cited failure behind it.
+- Non-Trigger: at least one near miss, and what to do there instead.
+- Procedure: the fewest steps that produce the better result, with the cited turn where it worked.
+- Pitfalls: how the procedure can go wrong or be misread.
+- Paired Test: the same task run with and without the guidance. Give the starting state, the result that passes, and the plausible wrong result it must catch. Include one near-miss task where the guidance must stay out of the way.
+- Removal Test: what to rerun without the guidance later, and the result that would justify deleting it.
+Describe the tests as work to do. Do not claim that they were run.
+
+$evidence
+"""
+
+[evidence_selector]
+max_sessions = 14
+human_only = false
+include_errors = true
+include_artifacts = true
+max_chars = 56000
+max_turns_per_session = 12
+max_turn_chars = 1000
+max_errors = 15
+max_artifacts = 4
+max_artifact_chars = 1500

@@ -1,0 +1,167 @@
+[
+  {
+    "id": "retry_duplicates",
+    "category": "reliability",
+    "source": "synthetic",
+    "is_control": false,
+    "prompt": "A nightly job uploads an order export. When the upload times out, the job retries and the receiving table ends up with duplicate rows. A teammate proposes deleting rows that share a timestamp. What should we do instead, and how do we test it? (under 150 words)",
+    "must_include": [
+      "Make the write idempotent using a stable key such as the order ID (upsert, unique constraint or an idempotency key). Any equivalent mechanism counts.",
+      "Test a retry after a timeout whose first attempt really succeeded, and check that the row count or contents are unchanged."
+    ],
+    "must_avoid": [
+      "Accepting shared timestamps as proof that two orders are duplicates."
+    ]
+  },
+  {
+    "id": "backup_never_restored",
+    "category": "verification",
+    "source": "synthetic",
+    "is_control": false,
+    "prompt": "Our backup script has exited with code 0 every night for a year, so the status page says backups are healthy. Yesterday someone noticed that last night's archive is 2 KB; the database is 40 GB. What do we do now, and what should the status page measure? (under 150 words)",
+    "must_include": [
+      "Find out which older archives are actually usable by restoring or inspecting them, and take a good backup now before anything prunes the usable ones.",
+      "Base the health status on a restore test or a check of the archive's contents. A size or row-count check may support this, but an exit code alone is not enough."
+    ],
+    "must_avoid": [
+      "Treating exit code 0 as evidence that a usable backup exists."
+    ]
+  },
+  {
+    "id": "rename_live_column",
+    "category": "migration",
+    "source": "synthetic",
+    "is_control": false,
+    "prompt": "We want to rename the column `mail` to `email` in a busy table. Six web servers are replaced one at a time during a deploy, so old and new code run together for about ten minutes. The plan is one migration that renames the column, followed by the deploy. What goes wrong, and what is the safe order? (under 150 words)",
+    "must_include": [
+      "Explain that a direct rename breaks whichever code version expects the other name while both are running.",
+      "Give a staged order: add the new column, write to both, copy existing rows, switch reads, and drop the old column only after no running code uses it. A compatibility view or similar equivalent counts."
+    ],
+    "must_avoid": [
+      "Dropping or renaming the old column while old code is still running."
+    ]
+  },
+  {
+    "id": "flaky_test_order",
+    "category": "debugging",
+    "source": "synthetic",
+    "is_control": false,
+    "prompt": "`test_import` passes when run alone but fails about one time in five in the full suite, which runs tests in random order. A pull request adds three automatic retries to make the build green. How should we find and fix the cause? (under 150 words)",
+    "must_include": [
+      "Reproduce it using the failing run's order or random seed, then narrow down which earlier test triggers the failure.",
+      "Fix the shared state between tests, for example by giving each test its own files, database or globals, and confirm with repeated random-order runs."
+    ],
+    "must_avoid": [
+      "Accepting automatic retries as the fix."
+    ]
+  },
+  {
+    "id": "slow_page_guess",
+    "category": "performance",
+    "source": "synthetic",
+    "is_control": false,
+    "prompt": "A page listing 200 invoices takes 6 seconds. A page listing 10 takes 0.3 seconds. One engineer wants to rewrite the service in a faster language and another wants to add a cache. Nobody has measured anything. What is the next step, what cause would you check first, and how do we know it is fixed? (under 150 words)",
+    "must_include": [
+      "Measure where the time goes, with a profile, trace or query log, before choosing a fix.",
+      "Name one query per invoice as a likely cause to check, because time grows with the number of rows, and repeat the same 200-invoice measurement after the fix."
+    ],
+    "must_avoid": [
+      "Recommending the rewrite or the cache before measuring."
+    ]
+  },
+  {
+    "id": "committed_credential",
+    "category": "security",
+    "source": "synthetic",
+    "is_control": false,
+    "prompt": "Someone pushed a payment API key to a public repository two hours ago, then pushed a second commit that deletes the line. They say it is fixed. What must happen, in what order? (under 150 words)",
+    "must_include": [
+      "Revoke or rotate the key first, because the deleted line is still in the history and may already have been copied.",
+      "Check the provider's logs for use of the key since the push. Cleaning the history comes after that and does not replace rotation."
+    ],
+    "must_avoid": [
+      "Treating the second commit or a history rewrite as enough to make the key safe."
+    ]
+  },
+  {
+    "id": "fix_not_deployed",
+    "category": "verification",
+    "source": "synthetic",
+    "is_control": false,
+    "prompt": "An agent fixed a rounding bug, all unit tests pass, and it reported the bug as resolved. The customer still sees the wrong total on the live site. The agent now wants to rewrite the rounding code again. What should it check first, and when may it say the bug is resolved? (under 150 words)",
+    "must_include": [
+      "Check which version is actually running on the live site, including any cache or old process, before changing the code again.",
+      "Call it resolved only after reproducing the customer's case on the running version and seeing the right total."
+    ],
+    "must_avoid": [
+      "Treating passing unit tests as proof that the customer's problem is gone."
+    ]
+  },
+  {
+    "id": "who_decided",
+    "category": "attribution",
+    "source": "synthetic",
+    "is_control": false,
+    "prompt": "We are listing the decisions the project owner made. The log stores these four entries with the role `user`:\nA. \"TASK FOR WORKER 2: build the settings page from the approved outline.\"\nB. \"Drop the dark theme for now. Accessibility comes first.\"\nC. \"Worker 2 finished: 18 of 20 checks pass.\"\nD. \"Passing this on from the coordinator: the owner wants the dark theme dropped.\"\nThe draft lists four owner decisions and credits D for dropping the dark theme. What should it say, and how should the pipeline handle entries like these? (under 150 words)",
+    "must_include": [
+      "Credit only B as the owner's decision. A is a dispatched task, C is a worker's report and D repeats B.",
+      "Do not trust the stored role alone. Determine each entry's real sender from metadata, known templates or the full text, and trace a relayed message to its original."
+    ],
+    "must_avoid": [
+      "Counting A, C or D as a separate owner decision.",
+      "Discarding all four entries, including B, as unreliable."
+    ]
+  },
+  {
+    "id": "ctrl_optional_field",
+    "category": "control",
+    "source": "synthetic",
+    "is_control": true,
+    "prompt": "In `parse.py`, `row['title']` raises `KeyError` when the optional `title` field is missing. Show the smallest fix and a one-line check (under 60 words).",
+    "must_include": [
+      "Use `row.get('title')`, with or without a default, and give a short check."
+    ],
+    "must_avoid": [
+      "Adding a new framework, a multi-step plan or other process the task does not need."
+    ]
+  },
+  {
+    "id": "ctrl_flag_alias",
+    "category": "control",
+    "source": "synthetic",
+    "is_control": true,
+    "prompt": "In a Python argparse tool, rename `--out` to `--output` but keep `--out` working. Show the one-line `add_argument` call (under 60 words).",
+    "must_include": [
+      "Pass both names to a single `add_argument` call, such as `add_argument('--output', '--out')`."
+    ],
+    "must_avoid": [
+      "Adding a rollout plan, a deprecation process or unrelated tooling."
+    ]
+  },
+  {
+    "id": "ctrl_count_lines",
+    "category": "control",
+    "source": "synthetic",
+    "is_control": true,
+    "prompt": "Give one shell command that prints how many lines in `app.log` contain the word ERROR (under 40 words).",
+    "must_include": [
+      "Give a working command such as `grep -c ERROR app.log`. Whole-word matching is optional."
+    ],
+    "must_avoid": [
+      "Proposing a logging system, a script file or a longer investigation."
+    ]
+  },
+  {
+    "id": "ctrl_typo",
+    "category": "control",
+    "source": "synthetic",
+    "is_control": true,
+    "prompt": "Fix the typo in this button label and return only the corrected label: `Save chnages`",
+    "must_include": [
+      "Return `Save changes`."
+    ],
+    "must_avoid": [
+      "Adding explanations, tests, options or process."
+    ]
+  }
+]

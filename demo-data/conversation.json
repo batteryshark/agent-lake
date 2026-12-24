@@ -1,0 +1,26 @@
+{
+  "note": "Invented conversation. No real person, project or session.",
+  "session_id": "duplicate-orders",
+  "directory": "/srv/projects/order-export",
+  "title": "Duplicate rows in the order export",
+  "events": [
+    {"kind": "message", "role": "user", "at": "2026-01-15T10:00:00Z",
+     "text": "The nightly order export has duplicate rows whenever the upload is retried. Find out why and fix it."},
+    {"kind": "message", "role": "assistant", "at": "2026-01-15T10:01:00Z",
+     "text": "Each retry appends the whole batch again. I will try removing duplicates by timestamp first."},
+    {"kind": "tool_call", "call_id": "test-1", "at": "2026-01-15T10:05:00Z",
+     "name": "Bash", "input": {"command": "python -m unittest test_export.py"}},
+    {"kind": "tool_result", "call_id": "test-1", "at": "2026-01-15T10:05:04Z",
+     "is_error": true, "text": "AssertionError: expected 3 rows, got 2: two orders share a timestamp"},
+    {"kind": "message", "role": "assistant", "at": "2026-01-15T10:06:00Z",
+     "text": "The timestamp approach failed its test: it drops a real order when two share a timestamp."},
+    {"kind": "message", "role": "user", "at": "2026-01-15T10:08:00Z",
+     "text": "Use the order ID as the idempotency key, and never drop a real order."},
+    {"kind": "tool_call", "call_id": "test-2", "at": "2026-01-15T10:20:00Z",
+     "name": "Bash", "input": {"command": "python -m unittest test_export.py"}},
+    {"kind": "tool_result", "call_id": "test-2", "at": "2026-01-15T10:20:03Z",
+     "is_error": false, "text": "Ran 4 tests. OK"},
+    {"kind": "message", "role": "assistant", "at": "2026-01-15T10:21:00Z",
+     "text": "The export now writes by order ID and all 4 tests pass, including a retried upload. It has not run against the live nightly job yet."}
+  ]
+}
