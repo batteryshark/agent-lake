@@ -416,7 +416,7 @@ class EvalHarvestTests(WorkloadTestCase):
         return json.dumps(answer | changes)
 
     def test_loads(self):
-        w = rw.find_workload('eval-harvest@1')
+        w = rw.find_workload('eval-harvest@2')
         self.assertEqual((w.id, w.output_format, w.allow_no_output), ('eval-harvest', 'json', True))
         for family in ('bug_repair', 'binary_container', 'x86_re', 'rubric_case'):
             self.assertIn(f'- {family}:', w.system_prompt)
@@ -425,7 +425,7 @@ class EvalHarvestTests(WorkloadTestCase):
     def test_list_and_render_commands(self):
         code, out, err = self.cli('list')
         self.assertEqual((code, err), (0, ''))
-        self.assertIn('eval-harvest@1', out)
+        self.assertIn('eval-harvest@2', out)
         before = self.db.read_bytes()
         common = ('--project', 'demo', '--lake-db', str(self.db))
         code, rendered, err = self.cli('render', 'eval-harvest', *common)
@@ -450,6 +450,29 @@ class EvalHarvestTests(WorkloadTestCase):
                 code, _, err = self.run_model('eval-harvest', reply)
                 self.assertEqual(code, 1)
                 self.assertIn(message, err)
+
+    def test_harvest_requires_a_complete_case_and_displayed_quotes(self):
+        item = json.loads(self.answer())['candidates'][0]
+        failure, positive = item['citations']
+        for changes, message in [
+            ({'fixture': ''}, 'nonempty fixture'),
+            ({'family': ['rubric_case']}, 'known family'),
+            ({'check': {'pass': 'works'}}, 'pass and fail checks'),
+            ({'citations': [failure]}, 'both failure and correct behavior'),
+            ({'citations': [failure | {'quote': 'I passed it in production.'}, positive]}, 'exact quote'),
+            ({'citations': [failure | {'quote': positive['quote']}, positive]}, 'exact quote'),
+            ({'citations': [failure | {'quote': '.'}, positive]}, 'exact quote'),
+            ({'citations': [failure | {'quote': 'e'}, positive]}, 'exact quote'),
+            ({'citations': [failure, failure | {'shows': 'correct behavior'}]}, 'same quote'),
+            ({'citations': [failure | {'shows': []}, positive]}, 'valid shows'),
+        ]:
+            with self.subTest(changes=changes):
+                code, _, err = self.run_model('eval-harvest', self.answer(candidates=[item | changes]))
+                self.assertEqual(code, 1, err)
+                self.assertIn(message, err)
+        code, _, err = self.run_model('eval-harvest', self.answer(candidates=[item, item]))
+        self.assertEqual(code, 1, err)
+        self.assertIn('repeats an id', err)
 
 
 if __name__ == '__main__':

@@ -1,7 +1,8 @@
 # Catalog 2B: Correction follow-through.
 # Point --query at the correction, ideally by citation: --query '[session_key#seq] short description'
 id = "correction-follow-through"
-version = 1
+version = 2
+check_opportunities = true
 question = "Was the cited correction actually applied at later, independent opportunities?"
 output_format = "markdown"
 max_words = 500
@@ -14,6 +15,9 @@ You check whether one correction changed later behavior. You are an auditor, not
 
 What counts:
 - An opportunity is a later attempt where the correction should have governed what the agent did. It must be independent: a new task, session or restart, not the same reply or the immediate fix the principal just asked for.
+- Compare session keys before grouping attempts. A different key with a new task is a separate opportunity even if it mentions the same function. Count the task once.
+- List every condition in the correction, including order. For "check before changing", identify separate evidence of the check and the change in that order. A failing pre-check counts. A final test, even from automation, cannot prove the order.
+- If only the agent says it checked first, classify the opportunity as unknown. Describe any verified result separately. Never count partial proof as observed. A recorded contrary action is missed.
 - Only an action or its result proves application: a command that ran, a file that changed, a choice that was made.
 - Repeating the rule in prose, promising to follow it, or writing it into a memory file, instruction file, plan or handoff is NOT behavioral application. Classify an opportunity whose only evidence is that kind of text as unknown.
 - A correction repeated by the principal suggests an earlier miss, but cite the miss itself before counting it.
@@ -37,11 +41,12 @@ If no correction is named above, use the clearest explicit correction in a turn 
 
 Write these sections:
 - Correction: what was asked, by whom and when, with its citation.
-- Opportunities: one bullet per candidate, in time order: classification, what was done, citation.
-- Tally: eligible, observed, missed, unknown, out_of_scope. The numbers must match the bullets.
-- Verdict: one of held, partly held, not held, or unproven. Say whether it survived a restart or a new session. Zero observed and zero missed means unproven.
+- Opportunities: one line per task, in time order, formatted "- observed: action [session_key#seq]". Use one of the four classifications. For observed or missed, cite the agent turn showing the action first. If only the human verified a result, use unknown. With zero candidates write "None".
+- Tally: one line exactly like "eligible: 1, observed: 0, missed: 1, unknown: 0, out_of_scope: 0", replacing all five numbers with counts from your bullets.
+- Verdict: begin with "held" only if every eligible opportunity was observed and there was at least one. Use "partly held" for both observed and missed, "not held" for misses without observations, and "unproven" otherwise (including unknowns without misses). Say whether it survived a restart or a new session.
 - Coverage Gaps: what the evidence leaves out that could change the verdict.
 
+Use separate citations such as [a#2] [a#5]. Never combine the endpoints into a range.
 Abstain if the evidence contains no correction to check.
 
 $evidence

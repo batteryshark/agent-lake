@@ -1,6 +1,7 @@
 # Catalog 2C: Knowledge article or how-to, with edition metadata.
 id = "knowledge-article"
-version = 1
+version = 2
+verification_heading = "Verification"
 question = "What question can a reader now answer, or what procedure can they repeat, and under which conditions?"
 output_format = "markdown"
 max_words = 800
@@ -32,11 +33,11 @@ Project(s): $projects
 Focus: $query
 
 Fill in the metadata block like this:
-- owner: who maintains the article, if the evidence says so. Otherwise "unassigned". Do not guess a name.
+- owner: copy the named owner of the documented procedure, recipe or article from the evidence. A team or role counts. Use "unassigned" only if none is named. Performing a test does not make the tester the owner.
 - applicability: the versions, environment and conditions under which the answer was checked.
 - verification_method: how it was checked, such as the test or measurement.
-- verification_date: the date of the turn that shows the result of that check, copied from the evidence. If that turn has no date, abstain.
-- review_trigger: the change that would make the answer suspect, such as a new version of a named dependency.
+- verification_date: the date of the result cited under Verification. A request or earlier partial result cannot date a later check. If the result has no date, abstain.
+- review_trigger: preserve the stated condition for rechecking the answer. If none is given, mark your suggested condition as proposed. Do not expand a stated trigger or schedule work.
 - supersedes: the earlier answer or article this replaces, if the evidence shows one. Otherwise "none known".
 
 Then write these sections:

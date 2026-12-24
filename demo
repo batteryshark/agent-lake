@@ -98,9 +98,11 @@ def run(work: Path) -> None:
 
     bad = lake(*workload, '--answer', 'examples/demo/answer-invented-citation.md', '--out', str(work / 'bad.md'), code=1)
     print(bad.stderr.rstrip())
-    expect(f'does not exist in the lake: [{SESSION}#99]' in bad.stderr, 'rejected for the wrong reason')
+    expect('does not exist in the lake' in bad.stderr, 'rejected for the wrong reason')
     expect(not (work / 'bad.md').exists(), 'the rejected answer was saved as if it had passed')
     expect((work / 'bad.md.rejected').is_file(), 'the rejected answer was not preserved')
+    expect(f'[{SESSION}#99]' in (work / 'bad.md.rejected').read_text(), 'missing invented turn')
+    print(f'The invented citation [{SESSION}#99] was rejected.')
 
     compared = lake('bench', '--compare', 'examples/demo/bench-baseline.json', 'examples/demo/bench-variant.json').stdout
     print(compared.rstrip())

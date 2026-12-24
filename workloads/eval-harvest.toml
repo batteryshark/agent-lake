@@ -1,12 +1,13 @@
 # Eval harvest: turn past failures into evaluation specs that someone else could build.
 # Each candidate maps to one task family. rubric_case maps onto eval/applied_cases.json.
 id = "eval-harvest"
-version = 1
+version = 2
 question = "Which failures in this work can become concrete, verifiable, self-contained evaluation cases?"
 output_format = "json"
 max_words = 900
 min_citations = 1
 items_key = "candidates"
+check_harvest = true
 allow_no_output = true
 required_json_keys = ["verdict", "reason", "candidates", "coverage_gaps"]
 
@@ -65,7 +66,7 @@ Return one JSON object with at most 4 candidates, strongest first:
 }
 
 Rules for the fields:
-- Every candidate needs its own citations. Copy each quote exactly, in at most 25 words, and leave out any square brackets.
+- Cite both "failure" and "correct behavior" in each candidate. Copy a contiguous phrase from each displayed conversational turn exactly, with at least two letters or digits and at most 25 words. Use different excerpts for the two roles. Pick phrases without square brackets. Never quote a grouped error summary or paraphrase a quote.
 - The fixture must not reveal the answer. Expected values belong only in "check".
 - Replace personal names, home directories, hostnames and secrets in the fixture with neutral placeholders.
 - With "no_output", set "candidates" to an empty list.
