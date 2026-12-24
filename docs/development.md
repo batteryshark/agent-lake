@@ -32,8 +32,10 @@ Run `python3 -B -m eval.retrieval_eval --help` for the separate retrieval benchm
 
 With `zstd` and `rclone` on `PATH`, `python3 -B -m unittest -v tests.test_backup_restore`
 also exercises a local restore. It copies the demo lake and ACap archive to a temporary
-folder, verifies the manifest, rebuilds search in a new home and repeats sync. No
-configured remotes are used. The test skips if either tool is missing.
+folder, verifies the manifest, rebuilds search in a new home and checks that
+sync finds the restored archive without duplicating the session. It then rebuilds
+an empty lake from that archive alone and checks the same search result.
+No configured remotes are used. The test skips if either tool is missing.
 
 The source check expects UTF-8 files without caches, databases or generated
 reports. It verifies the reviewed logo by SHA-256. Use `--root DIRECTORY --json`

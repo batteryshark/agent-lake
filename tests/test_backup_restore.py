@@ -67,5 +67,16 @@ class BackupRestoreTest(unittest.TestCase):
             hits = json.loads(self.run_in(restored, *search))['results']
             self.assertEqual([(h['session_key'], h['turn_seq']) for h in hits], [(sample['SESSION'], 6)])
             report = json.loads(self.run_in(restored, 'bin/lake', 'sync', '--json'))
-            self.assertEqual(report['ingest']['sessions_new'], 0)
+            self.assertEqual(report['sources'], [{'path': str(restored / acap), 'host': 'demo-host'}])
+            self.assertEqual(report['errors'], [])
+            self.assertEqual(report['ingest'], {'sessions_new': 0, 'sessions_updated': 0, 'artifacts_new': 0})
             self.assertEqual(json.loads(self.run_in(restored, *search))['results'], hits)
+
+            # A restored lake alone could still answer the search if the archive were unusable.
+            fresh = root / 'from archive'
+            (fresh / acap).parent.mkdir(parents=True)
+            shutil.copyfile(restored / acap, fresh / acap)
+            report = json.loads(self.run_in(fresh, 'bin/lake', 'sync', '--json'))
+            self.assertEqual(report['errors'], [])
+            self.assertEqual(report['ingest']['sessions_new'], 1)
+            self.assertEqual(json.loads(self.run_in(fresh, *search))['results'], hits)

@@ -485,24 +485,39 @@ class BackupTest(SiteTest):
         self.assertEqual([p.name for p in self.home.glob('.backup-tmp-*')], [])
 
     def test_manifest_describes_the_snapshot_even_if_a_writer_commits(self):
-        snapshot = backup_gdrive.sqlite_snapshot_and_zstd
+        connect = sqlite3.connect
+        lake = self.lake
 
-        def write_before_copy(source, target, **kwargs):
-            if source == self.lake:
-                with closing(sqlite3.connect(source)) as db, db:
-                    db.execute("INSERT INTO harness_artifacts "
-                               "(harness, host, artifact_kind, name, content_sha256, source_origin) "
-                               "VALUES ('demo','host','note','late','late','test')")
-            return snapshot(source, target, **kwargs)
+        def commit_note(name):
+            with closing(connect(lake)) as db, db:
+                db.execute("INSERT INTO harness_artifacts "
+                           "(harness, host, artifact_kind, name, content_sha256, source_origin) "
+                           "VALUES ('demo','host','note',?,?,'test')", (name, name))
 
-        with mock.patch.object(backup_gdrive, 'sqlite_snapshot_and_zstd', write_before_copy):
+        class LiveSource(sqlite3.Connection):
+            def backup(self, *args, **kwargs):
+                # Deterministic commits on both sides of the real SQLite copy.
+                commit_note('before-copy')
+                super().backup(*args, **kwargs)
+                commit_note('after-copy')
+
+        def open_db(database, *args, **kwargs):
+            if database == lake.as_uri() + '?mode=ro':
+                kwargs['factory'] = LiveSource
+            return connect(database, *args, **kwargs)
+
+        with mock.patch.object(sqlite3, 'connect', open_db):
             code, _, err = self.backup('--remote', 'mydrive:lake')
         self.assertEqual(code, 0, err)
         folder = self.remote / 'mydrive/lake'
         counts = json.loads((folder / 'manifest.json').read_text())['lake_counts']
         with closing(sqlite3.connect(folder / 'session-lake.sqlite.zst')) as copied:
-            self.assertEqual(copied.execute("SELECT name FROM harness_artifacts WHERE name='late'").fetchone(), ('late',))
+            self.assertEqual(copied.execute("SELECT name FROM harness_artifacts WHERE name LIKE '%-copy'").fetchall(),
+                             [('before-copy',)])
             self.assertEqual(counts['harness_artifacts'], copied.execute('SELECT count(*) FROM harness_artifacts').fetchone()[0])
+        with closing(connect(lake)) as live:
+            self.assertEqual(live.execute('SELECT count(*) FROM harness_artifacts').fetchone()[0],
+                             counts['harness_artifacts'] + 1)
 
 
 class IngestTest(SiteTest):
