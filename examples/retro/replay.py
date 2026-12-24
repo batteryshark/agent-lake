@@ -17,15 +17,16 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-REPO = HERE.parents[1]
-sys.path.insert(0, str(REPO))
-import run_workload as rw
+# The example can run by absolute path from outside the checkout.
+sys.path.insert(0, str(HERE.parents[1]))
+from lake.extraction import run_workload as rw  # noqa: E402
+from lake.paths import SCHEMA_SQL_PATH  # noqa: E402
 
 
 def make_lake(path: Path) -> None:
     """Load conversation.json into a new lake."""
     con = sqlite3.connect(path)
-    con.executescript((REPO / 'schema.sql').read_text(encoding='utf-8'))
+    con.executescript(SCHEMA_SQL_PATH.read_text(encoding='utf-8'))
     for start, s in enumerate(json.loads((HERE / 'conversation.json').read_text(encoding='utf-8'))['sessions']):
         harness, host, native_id = s['key'].split(':')
         con.execute(

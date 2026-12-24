@@ -7,7 +7,7 @@ Enforces CPU-only execution (CUDA_VISIBLE_DEVICES="") so GPU workloads are never
 Supports:
   - BM25 baseline across FTS5 query modes:
       * strict  : implicit-AND prepare_fts_query()
-      * auto    : lake_cli.py tiered STRICT -> fast selective RELAXED fallback (default CLI mode)
+      * auto    : lake search tiered STRICT -> fast selective RELAXED fallback (default CLI mode)
       * relaxed : stopword-filtered naive FTS5 OR shortlist (recall upper-bound reference)
       * both    : runs strict and relaxed side by side
       * all     : runs strict, auto, and relaxed side by side
@@ -20,7 +20,7 @@ Reports:
   - Top-1, Top-5, Top-20 shortlist recall (overall, by category, by query_style)
   - MRR@20
   - Query latency p50 / p95 (ms)
-  - Real retrieved-chunk truncation rates at 256, 512, 1024, 4096 tokens and lake_cli.py's 2000-char clip
+  - Real retrieved-chunk truncation rates at 256, 512, 1024, 4096 tokens and lake search's 2000-char clip
   - Positive vs Decoy score separation (median/p25/p75, AUROC, decoy FPR at 80%/90% positive recall)
 """
 from __future__ import annotations
@@ -38,23 +38,15 @@ from pathlib import Path
 import re
 import sqlite3
 from statistics import median
-import sys
 import time
 from typing import Any, Protocol
 import urllib.error
 import urllib.parse
 import urllib.request
 
-# Reuse read-only helpers & exact FTS5 preparation from lake_cli.py
-SESSION_LAKE_DIR = Path(__file__).resolve().parent.parent
-if str(SESSION_LAKE_DIR) not in sys.path:
-    sys.path.insert(0, str(SESSION_LAKE_DIR))
-
-from lake_cli import (  # noqa: E402
-    DEFAULT_FTS_DB,
-    DEFAULT_LAKE_DB,
-    DEFAULT_RERANK_MAX_CHARS,
-    build_rerank_doc,
+from lake.paths import default_fts_db, default_lake_db
+from lake.search.rerank import DEFAULT_RERANK_MAX_CHARS, build_rerank_doc
+from lake.search.query import (
     execute_fts,
     open_readonly,
     prepare_fts_query,
@@ -227,7 +219,7 @@ def retrieve_candidates(
     project = case.get("project")
     kind = case.get("kind")
 
-    # Directly evaluate lake_cli.py's production tiered search functions for 'auto'
+    # Directly evaluate lake search's production tiered search functions for 'auto'
     if mode == "auto":
         if scope == "blocks":
             cands = search_blocks(
@@ -730,8 +722,8 @@ def print_summary(report: dict[str, Any]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Evaluate session-lake retrieval & decoy abstention (CPU-only).")
     parser.add_argument("--cases", type=Path, default=Path(__file__).with_name("cases.json"))
-    parser.add_argument("--fts-db", type=Path, default=DEFAULT_FTS_DB)
-    parser.add_argument("--lake-db", type=Path, default=DEFAULT_LAKE_DB)
+    parser.add_argument("--fts-db", type=Path, default=default_fts_db())
+    parser.add_argument("--lake-db", type=Path, default=default_lake_db())
     parser.add_argument("--mode", choices=("auto", "strict", "relaxed", "both", "all"), default="all")
     parser.add_argument("--top-k", type=int, default=20)
     parser.add_argument(

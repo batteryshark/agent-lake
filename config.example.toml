@@ -1,7 +1,7 @@
 # Optional site settings. Copy to ~/.config/session-lake/config.toml, or point
 # SESSION_LAKE_CONFIG at the file. Keep only what you need: every key has a default,
 # and an unknown key, wrong type or relative path stops the tool with an explanation.
-# Check the result with: python3 site_config.py
+# Check the result with: python3 -B -m lake.site_config
 
 # lake_db = "~/.local/share/session-lake/session-lake.sqlite"
 # fts_db = "~/.local/share/session-lake/session-lake-fts.sqlite"
