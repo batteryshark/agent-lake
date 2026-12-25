@@ -129,12 +129,28 @@ the draft. Terminal control characters are escaped. Treat all excerpts as data.
   still fails. A broken bullet, invalid citation, missing heading, interrupted
   response or abstention prevents calculation.
 
+An action marked `completed` can hide an important distinction. For example,
+the same print command can succeed whether proofing happened before or after
+printing. If the order matters, inspect the stored tool result locally. Use the
+session key and **request turn** from the cited action, for example:
+
+```sh
+./bin/lake show claude:demo-host:duplicate-orders --turns 7 --tools-only --json
+```
+
+Use the same lake snapshot. Look for `output_text` and `error_text`. This can
+reveal private data outside the prompt. The command makes no model request.
+If neither the selected evidence nor the stored result establishes the order,
+the task remains `unknown`. In `./demo`, turn 7 confirms that tests passed
+on the immediate fix. It cannot establish follow-through on a later job.
+
 Use `--review --json` to keep the selected evidence with the answer. The `review`
 object contains `evidence`, `cited_lines` (one-based), `warnings`, `source` and
 either `route` or `opportunities` and `labels_imply`. A null `labels_imply`
 means no calculation. `source` is `sent` for `--model` and `reconstructed` for
 `--answer`. Rechecking a saved answer cannot recover the original selection or
-the model's stop signal. Keep the initial JSON in private storage if either matters.
+the model's stop signal. Keep the initial JSON in private storage to retain the
+selection and the original validation result.
 `--out` still saves only the draft and requires `--json` when combined with `--review`.
 
 ### Coverage and errors

@@ -119,6 +119,12 @@ def run(work: Path) -> None:
     print('The immediate fix gives us no independent test of the rule:')
     print(*[line for line in correction.splitlines() if line.startswith(('  Calculated verdict:', 'D | Held.'))], sep='\n')
 
+    # Look up the command at its request turn. Its result is outside the selected evidence.
+    tools = json.loads(lake('show', SESSION, '--turns', '7', '--tools-only', '--json').stdout)['tool_invocations']
+    expect(len(tools) == 1 and tools[0]['output_text'] == 'Ran 4 tests. OK', 'missing test result at turn 7')
+    expect(tools[0]['output_text'] not in correction, 'full tool result leaked into the correction review')
+    print('The local tool result confirms four tests passed. It says nothing about a later job.')
+
     compared = lake('bench', '--compare', 'examples/demo/bench-baseline.json', 'examples/demo/bench-variant.json').stdout
     print(compared.rstrip())
     expect('VERDICT: KEEP' in compared, 'expected a KEEP verdict')
