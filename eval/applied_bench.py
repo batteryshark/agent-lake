@@ -19,12 +19,14 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import http.client
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import time
 from typing import Any
 import urllib.error
@@ -41,6 +43,7 @@ CANDIDATE_SYSTEM_BASE = (
     "Answer directly and concretely within any requested word limit."
 )
 
+JUDGE_MAX_TOKENS = 4096
 JUDGE_SYSTEM = """You are a strict, skeptical blind evaluator grading an engineering response against a rubric.
 You do NOT know which model produced the answer or whether any skill was injected.
 
@@ -92,10 +95,7 @@ def add_auth(req: urllib.request.Request, api_key: str | None) -> None:
         req.add_unredirected_header("Authorization", f"Bearer {api_key}")
 
 
-def post_chat(
-    base_url: str, model: str, system: str, user: str, max_tokens: int = 800, api_key: str | None = None,
-) -> tuple[str, float]:
-    t0 = time.monotonic()
+def chat_body(model: str, system: str, user: str, max_tokens: int) -> dict[str, Any]:
     body: dict[str, Any] = {
         "model": model,
         "temperature": 0.0,
@@ -107,7 +107,20 @@ def post_chat(
     }
     if "glimmer" in model.lower():
         body["reasoning_effort"] = "low"
-    payload = json.dumps(body).encode("utf-8")
+    return body
+
+
+def judge_digest(base_url: str, model: str) -> str:
+    """Identify client-side grading settings without storing URLs or authorization headers."""
+    settings = chat_body(model, JUDGE_SYSTEM, "", JUDGE_MAX_TOKENS)
+    return hashlib.sha256(json.dumps([server_root(base_url), settings], sort_keys=True).encode()).hexdigest()
+
+
+def post_chat(
+    base_url: str, model: str, system: str, user: str, max_tokens: int = 800, api_key: str | None = None,
+) -> tuple[str, float]:
+    t0 = time.monotonic()
+    payload = json.dumps(chat_body(model, system, user, max_tokens)).encode("utf-8")
     req = urllib.request.Request(
         f"{server_root(base_url)}/v1/chat/completions",
         data=payload,
@@ -148,8 +161,27 @@ def unload_llama_swap(base_url: str, api_key: str | None = None) -> bool:
 # Judging
 # ---------------------------------------------------------------------------
 def _as_bool(value: Any) -> bool:
-    """Some judges write "false" as a string, which bool() would read as true."""
-    return value.strip().lower() == "true" if isinstance(value, str) else bool(value)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+        return value.strip().lower() == "true"
+    raise ValueError("expected true or false")
+
+
+def _verdict(obj: Any) -> dict[str, Any]:
+    """Apply the same rubric to a live judge and to a saved report."""
+    if not isinstance(obj, dict):
+        raise ValueError("expected a verdict object")
+    passed = _as_bool(obj.get("pass"))
+    score = obj.get("score")
+    if isinstance(score, str) and score.strip() in ("0", "1", "2"):
+        score = int(score)
+    if type(score) is not int or score not in (0, 1, 2) or passed != (score == 2):
+        raise ValueError("expected score 0, 1 or 2 and pass only for score 2")
+    reason = obj.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("expected a nonempty reason")
+    return {"pass": passed, "score": score, "ceremony_bloat": _as_bool(obj.get("ceremony_bloat")), "reason": reason}
 
 
 def parse_judge_json(raw: str) -> dict[str, Any]:
@@ -157,30 +189,28 @@ def parse_judge_json(raw: str) -> dict[str, Any]:
     m = re.search(r"\{.*\}", cleaned, flags=re.S)
     if m:
         cleaned = m.group(0)
-    obj = json.loads(cleaned)
-    return {
-        "pass": _as_bool(obj.get("pass", False)),
-        "score": int(obj.get("score", 0)),
-        "ceremony_bloat": _as_bool(obj.get("ceremony_bloat", False)),
-        "reason": str(obj.get("reason", "")),
-    }
+    return _verdict(json.loads(cleaned))
 
 
-def judge_answer(
-    base_url: str, judge_model: str, case: dict[str, Any], answer: str, api_key: str | None,
-) -> tuple[dict[str, Any], float]:
-    """Return (verdict, seconds). An unreadable verdict fails the case and can be retried with --rejudge-errors."""
-    judge_user = (
+def judge_prompt(case: dict[str, Any], answer: str) -> str:
+    return (
         f"CASE ID: {case['id']} (control={case['is_control']})\n"
         f"TASK PROMPT:\n{case['prompt']}\n\n"
         f"MUST INCLUDE:\n- " + "\n- ".join(case["must_include"]) + "\n\n"
         "MUST AVOID:\n- " + "\n- ".join(case["must_avoid"]) + "\n\n"
         f"CANDIDATE ANSWER:\n{answer}\n"
     )
-    raw, seconds = post_chat(base_url, judge_model, JUDGE_SYSTEM, judge_user, max_tokens=4096, api_key=api_key)
+
+
+def judge_answer(
+    base_url: str, judge_model: str, case: dict[str, Any], answer: str, api_key: str | None,
+) -> tuple[dict[str, Any], float]:
+    """Return (verdict, seconds). An unreadable verdict fails the case and can be retried with --rejudge-errors."""
+    raw, seconds = post_chat(base_url, judge_model, JUDGE_SYSTEM, judge_prompt(case, answer),
+                             max_tokens=JUDGE_MAX_TOKENS, api_key=api_key)
     try:
         return parse_judge_json(raw), seconds
-    except Exception as exc:
+    except ValueError as exc:
         reason = f"judge_parse_error: {exc} (raw={raw[:120]!r})"
         return {"pass": False, "score": 0, "ceremony_bloat": False, "reason": reason}, seconds
 
@@ -207,27 +237,52 @@ MIXED = "MIXED / INVESTIGATE"
 RETIRE = "RETIRE / NO GAIN"
 
 
-def load_report(path: Path) -> dict[str, Any]:
+def read_json(path: Path, kind: str) -> Any:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise BenchError(f"cannot read report {path}: {exc}") from exc
+        raise BenchError(f"cannot read {kind} {path}: {exc}") from exc
+
+
+def save_report(path: Path, report: dict[str, Any]) -> None:
+    """A failed regrade must leave the original answers usable."""
+    try:
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise BenchError("the report destination must be a regular file")
+        with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+            pending = Path(directory) / "report.json"
+            with pending.open("x", encoding="utf-8") as stream:
+                os.chmod(pending, 0o600)
+                json.dump(report, stream, indent=2)
+                stream.write("\n")
+            pending.replace(path)
+    except OSError as exc:
+        raise BenchError(f"cannot save report {path}: {exc}") from exc
 
 
 def _cases_by_id(report: Any, side: str) -> dict[str, dict[str, Any]]:
     """Reduce a report to the fields a comparison needs, checking that they are there."""
     cases: dict[str, dict[str, Any]] = {}
     try:
+        if not isinstance(report["results"], list) or not report["results"]:
+            raise ValueError("expected at least one result")
+        if "judge_sha256" in report and not re.fullmatch(r"[0-9a-f]{64}", report["judge_sha256"]):
+            raise ValueError("invalid judge fingerprint")
         for r in report["results"]:
+            if not isinstance(r["id"], str) or not r["id"].strip():
+                raise ValueError("expected a case id")
             if r["id"] in cases:
                 raise BenchError(f"{side} report lists case {r['id']} twice")
-            v = r["verdict"]
+            if "case_sha256" in r and not re.fullmatch(r"[0-9a-f]{64}", r["case_sha256"]):
+                raise ValueError("invalid case fingerprint")
+            v = _verdict(r["verdict"])
             cases[r["id"]] = {
-                "control": bool(r["is_control"]),
-                "pass": bool(v["pass"]),
-                "score": int(v["score"]),
-                "bloat": bool(v.get("ceremony_bloat", False)),
-                "reason": " ".join(str(v.get("reason", "")).split()),
+                "control": _as_bool(r["is_control"]),
+                "case_sha256": r.get("case_sha256"),
+                "pass": v["pass"],
+                "score": v["score"],
+                "bloat": v["ceremony_bloat"],
+                "reason": " ".join(v["reason"].split()),
             }
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise BenchError(f"{side} is not an applied_bench report ({type(exc).__name__}: {exc})") from exc
@@ -271,7 +326,12 @@ def compare_reports(baseline: dict[str, Any], variant: dict[str, Any]) -> dict[s
     shared = [i for i in base if i in var]
     if not shared:
         raise BenchError("the two reports have no cases in common")
-    controls = [i for i in shared if base[i]["control"] or var[i]["control"]]
+    for i in shared:
+        if base[i]["control"] != var[i]["control"]:
+            raise BenchError(f"case {i} changed control status")
+        if base[i]["case_sha256"] != var[i]["case_sha256"]:
+            raise BenchError(f"case {i} has different or missing case fingerprints")
+    controls = [i for i in shared if base[i]["control"]]
 
     def total(field: str, ids: list[str], points_per_case: int = 1) -> dict[str, Any]:
         return _delta(sum(base[i][field] for i in ids), sum(var[i][field] for i in ids),
@@ -301,26 +361,42 @@ def compare_reports(baseline: dict[str, Any], variant: dict[str, Any]) -> dict[s
     }
 
     warnings = []
+    needs_rejudge = False
     for side, mine, other in [("baseline", base, var), ("variant", var, base)]:
         only = [i for i in mine if i not in other]
         if only:
             warnings.append(f"left out {len(only)} case(s) found only in the {side}: {', '.join(only)}")
-        unread = [i for i in shared if "judge_parse_error" in mine[i]["reason"]]
+        unread = [i for i in mine if mine[i]["reason"].startswith("judge_parse_error:")]
         if unread:
-            warnings.append(f"the judge's verdict was unreadable in the {side}, so these count as FAIL: "
-                            f"{', '.join(unread)}. Run --rejudge-errors on that report first")
+            needs_rejudge = True
+            warnings.append(f"the judge's verdict was unreadable in the {side}: {', '.join(unread)}. "
+                            "Shared cases with unreadable grades count as FAIL. Retry with --rejudge-errors first")
     if not controls:
         warnings.append("no control cases, so over-triggering on simple tasks was not tested")
     bloated = [i for i in controls if var[i]["bloat"] and not base[i]["bloat"]]
     if bloated:
         warnings.append(f"control case(s) newly flagged for ceremony bloat: {', '.join(bloated)}")
     b_info, v_info = result["baseline"], result["variant"]
-    if b_info["judge_model"] != v_info["judge_model"]:
-        warnings.append("the judge models differ, so the grades are not directly comparable")
+    judge_problem = None
+    if any(not isinstance(name, str) or not name.strip() for name in (b_info["judge_model"], v_info["judge_model"])):
+        judge_problem = "missing judge model"
+    elif b_info["judge_model"] != v_info["judge_model"]:
+        judge_problem = "judge models differ"
+    elif baseline.get("judge_sha256") != variant.get("judge_sha256"):
+        judge_problem = "judge settings differ or one fingerprint is missing"
+    if judge_problem:
+        warnings.append(judge_problem)
+    if "judge_sha256" not in baseline or any(base[i]["case_sha256"] is None for i in shared):
+        warnings.append("comparing without fingerprints for some inputs; verify original cases and judge settings")
     if b_info["model"] != v_info["model"] and b_info["skill"] != v_info["skill"]:
         warnings.append("both the model and the skill differ, so the cause of a change is unclear")
 
-    verdict, why = _decide(result)
+    if needs_rejudge:
+        verdict, why = MIXED, "rejudge unreadable verdicts before deciding"
+    elif judge_problem:
+        verdict, why = MIXED, judge_problem
+    else:
+        verdict, why = _decide(result)
     return {"verdict": verdict, "verdict_reason": why, "warnings": warnings, **result}
 
 
@@ -419,22 +495,69 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def rejudge(args: argparse.Namespace, base_url: str, api_key: str | None) -> None:
-    cases_by_id = {c["id"]: c for c in json.loads(args.cases.read_text(encoding="utf-8"))}
-    report = load_report(args.rejudge_errors)
+def case_digest(case: dict[str, Any]) -> str:
+    """Bind the input and grading rules without including their text in the report."""
+    fields = {k: case[k] for k in ("id", "prompt", "is_control", "must_include", "must_avoid")}
+    fields["judge_prompt"] = judge_prompt(case, "")
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def load_cases(path: Path) -> list[dict[str, Any]]:
+    cases = read_json(path, "cases")
+    if not isinstance(cases, list) or not cases:
+        raise BenchError("expected a nonempty list of cases")
+    seen = set()
+    for i, case in enumerate(cases, 1):
+        if not isinstance(case, dict) or any(not isinstance(case.get(k), str) or not case[k].strip()
+                                             for k in ("id", "prompt", "source", "category")):
+            raise BenchError(f"case {i} needs an id, prompt, source and category")
+        if case["id"] in seen:
+            raise BenchError(f"duplicate case id: {case['id']}")
+        seen.add(case["id"])
+        if not isinstance(case.get("is_control"), bool):
+            raise BenchError(f"case {i} requires a boolean is_control")
+        for key in ("must_include", "must_avoid"):
+            if not isinstance(case.get(key), list) or not all(isinstance(v, str) and v.strip() for v in case[key]):
+                raise BenchError(f"case {i} requires a list of strings for {key}")
+    return cases
+
+
+def rejudge(args: argparse.Namespace, base_url: str, api_key: str | None) -> bool:
+    """Return whether a judge was used. A no-op must not unload a shared model."""
+    cases_by_id = {c["id"]: c for c in load_cases(args.cases)}
+    report = read_json(args.rejudge_errors, "report")
+    _cases_by_id(report, "saved")
+    if report.get("judge_model") != args.judge_model:
+        raise BenchError("rejudging requires the original judge model")
+    if report.get("judge_sha256") != judge_digest(base_url, args.judge_model):
+        raise BenchError("cannot verify the original judge endpoint and grading settings")
+    # Check the whole batch before sending even the first saved answer.
+    pending = []
     for r in report["results"]:
-        if "judge_parse_error" not in r["verdict"].get("reason", ""):
-            continue
+        case = cases_by_id.get(r["id"])
+        if not case or r.get("case_sha256") != case_digest(case) or r["is_control"] != case["is_control"]:
+            raise BenchError(f"cannot verify the original prompt and rubric for case {r['id']}")
+        if not isinstance(r.get("answer"), str):
+            raise BenchError(f"missing saved answer for case {r['id']}")
+        r["verdict"] = _verdict(r["verdict"])
+        r["words"] = len(r["answer"].split())
+        if r["verdict"]["reason"].lstrip().startswith("judge_parse_error:"):
+            pending.append(r)
+    if not pending:
+        print("No unreadable verdicts to rejudge.")
+        return False
+    for r in pending:
         r["verdict"], r["judge_s"] = judge_answer(base_url, args.judge_model, cases_by_id[r["id"]], r["answer"], api_key)
         st = "PASS" if r["verdict"]["pass"] else "FAIL"
         print(f"  rejudge {st} {r['id']:36s} score={r['verdict']['score']}/2  {r['verdict']['reason'][:90]}", flush=True)
-    report["summary"].update(summarize(report["results"]))
-    args.rejudge_errors.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    report["summary"] = summarize(report["results"])
+    save_report(args.rejudge_errors, report)
     print(f"Updated {args.rejudge_errors}: {report['summary']}")
+    return True
 
 
 def run_cases(args: argparse.Namespace, base_url: str, api_key: str | None) -> None:
-    cases = json.loads(args.cases.read_text(encoding="utf-8"))
+    cases = load_cases(args.cases)
     sys_prompt = CANDIDATE_SYSTEM_BASE
     if args.skill:
         sys_prompt += "\n\n## Loaded Skill\n" + args.skill.read_text(encoding="utf-8").strip()
@@ -455,6 +578,7 @@ def run_cases(args: argparse.Namespace, base_url: str, api_key: str | None) -> N
         verdict, judge_s = judge_answer(base_url, args.judge_model, c, ans, api_key)
         results.append({
             "id": c["id"],
+            "case_sha256": case_digest(c),
             "category": c["category"],
             "source": c["source"],
             "is_control": c["is_control"],
@@ -472,6 +596,7 @@ def run_cases(args: argparse.Namespace, base_url: str, api_key: str | None) -> N
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "candidate_model": args.model,
         "judge_model": args.judge_model,
+        "judge_sha256": judge_digest(base_url, args.judge_model),
         "skill": str(args.skill) if args.skill else None,
         "elapsed_s": round(time.monotonic() - t_all, 1),
         "summary": summary,
@@ -480,7 +605,7 @@ def run_cases(args: argparse.Namespace, base_url: str, api_key: str | None) -> N
     tag = args.skill.stem if args.skill else "baseline"
     model_tag = re.sub(r"[/\\:]", "_", args.model)  # hosted names such as org/model are not valid file names
     out_path = args.out or (Path(__file__).resolve().parent / f"applied_bench_{model_tag}_{tag}.json")
-    out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    save_report(out_path, report)
     print(
         f"\nDone ({report['elapsed_s']}s): {summary['total_pass']} PASS "
         f"(pos={summary['positive_pass']}, ctrl={summary['control_pass']}, "
@@ -492,17 +617,19 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         if args.compare:
-            baseline, variant = (load_report(p) for p in args.compare)
+            baseline, variant = (read_json(p, "report") for p in args.compare)
             print(render_comparison(compare_reports(baseline, variant), args.format or "text"))
             return 0
 
         base_url = resolve_base_url(args.base_url)
         api_key = read_api_key(args.api_key_env)
-        try:
-            (rejudge if args.rejudge_errors else run_cases)(args, base_url, api_key)
-        finally:
-            if not args.no_unload and unload_llama_swap(base_url, api_key):
-                print("Unloaded llama-swap VRAM.", flush=True)
+        if args.rejudge_errors:
+            if not rejudge(args, base_url, api_key):
+                return 0
+        else:
+            run_cases(args, base_url, api_key)
+        if not args.no_unload and unload_llama_swap(base_url, api_key):
+            print("Unloaded llama-swap VRAM.", flush=True)
         return 0
     except BenchError as exc:
         print(f"error: {exc}", file=sys.stderr)

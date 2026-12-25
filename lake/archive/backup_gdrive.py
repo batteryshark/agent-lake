@@ -9,6 +9,7 @@ compresses with multi-threaded zstd, and uploads via rclone copyto.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -32,8 +33,8 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def sqlite_snapshot_and_zstd(src_db: Path, out_zst: Path) -> dict:
-    """Take a consistent SQLite online backup, compress with zstd -T0 -3, return metadata."""
+def sqlite_snapshot_and_zstd(src_db: Path, out_zst: Path, *, lake: bool = False) -> tuple[dict, dict[str, int]]:
+    """Return compressed file metadata and, for the lake, row counts from the same snapshot."""
     t0 = time.time()
     tmp_db = out_zst.with_suffix('')  # strips .zst
     if tmp_db.exists():
@@ -42,13 +43,14 @@ def sqlite_snapshot_and_zstd(src_db: Path, out_zst: Path) -> dict:
         out_zst.unlink()
 
     print(f'[snapshot] Backing up {src_db} ({src_db.stat().st_size / 1e9:.2f} GB)...', flush=True)
-    src_conn = sqlite3.connect(src_db.as_uri() + '?mode=ro', uri=True, timeout=60.0)
-    dst_conn = sqlite3.connect(str(tmp_db))
-    try:
-        src_conn.backup(dst_conn, pages=2000)
-    finally:
-        dst_conn.close()
-        src_conn.close()
+    counts = {}
+    with closing(sqlite3.connect(tmp_db)) as snapshot:
+        with closing(sqlite3.connect(src_db.as_uri() + '?mode=ro', uri=True, timeout=60.0)) as source:
+            source.backup(snapshot, pages=2000)
+        # A concurrent sync can change the source at any point, even between two counts.
+        if lake:
+            for table in ('sessions', 'turns', 'tool_invocations', 'harness_artifacts'):
+                counts[table] = snapshot.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
 
     uncompressed_bytes = tmp_db.stat().st_size
     t_snap = time.time() - t0
@@ -71,7 +73,7 @@ def sqlite_snapshot_and_zstd(src_db: Path, out_zst: Path) -> dict:
         'uncompressed_bytes': uncompressed_bytes,
         'compressed_bytes': compressed_bytes,
         'zst_sha256': digest,
-    }
+    }, counts
 
 
 def upload_file(local_path: Path, remote_path: str) -> None:
@@ -87,31 +89,16 @@ def upload_file(local_path: Path, remote_path: str) -> None:
 def backup(lake_db: Path, remote: str, acap_targets: list[tuple[str, Path]], status_file: Path | None) -> None:
     tmp_dir = Path(tempfile.mkdtemp(prefix='.backup-tmp-', dir=lake_db.parent))
     try:
-        # Collect quick summary counts from lake
-        c = sqlite3.connect(lake_db.as_uri() + '?mode=ro', uri=True, timeout=60.0)
-        try:
-            sessions_cnt = c.execute('SELECT COUNT(*) FROM sessions').fetchone()[0]
-            turns_cnt = c.execute('SELECT COUNT(*) FROM turns').fetchone()[0]
-            tools_cnt = c.execute('SELECT COUNT(*) FROM tool_invocations').fetchone()[0]
-            artifacts_cnt = c.execute('SELECT COUNT(*) FROM harness_artifacts').fetchone()[0]
-        finally:
-            c.close()
-
+        lake_zst = tmp_dir / 'session-lake.sqlite.zst'
+        lake_info, counts = sqlite_snapshot_and_zstd(lake_db, lake_zst, lake=True)
         manifest = {
             'backed_up_at_utc': datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z'),
             'remote_root': remote,
-            'lake_counts': {
-                'sessions': sessions_cnt,
-                'turns': turns_cnt,
-                'tool_invocations': tools_cnt,
-                'harness_artifacts': artifacts_cnt,
-            },
-            'files': {},
+            'lake_counts': counts,
+            'files': {'session-lake.sqlite.zst': lake_info},
         }
 
         # 1. session-lake.sqlite
-        lake_zst = tmp_dir / 'session-lake.sqlite.zst'
-        manifest['files']['session-lake.sqlite.zst'] = sqlite_snapshot_and_zstd(lake_db, lake_zst)
         upload_file(lake_zst, f'{remote}/session-lake.sqlite.zst')
         lake_zst.unlink(missing_ok=True)
 
@@ -119,7 +106,8 @@ def backup(lake_db: Path, remote: str, acap_targets: list[tuple[str, Path]], sta
         for label, db_p in acap_targets:
             zst_name = f'{label}.archive.sqlite.zst'
             zst_path = tmp_dir / zst_name
-            manifest['files'][f'acap/{zst_name}'] = sqlite_snapshot_and_zstd(db_p, zst_path)
+            info, _ = sqlite_snapshot_and_zstd(db_p, zst_path)
+            manifest['files'][f'acap/{zst_name}'] = info
             upload_file(zst_path, f'{remote}/acap/{zst_name}')
             zst_path.unlink(missing_ok=True)
 

@@ -46,7 +46,8 @@ class DemoTests(unittest.TestCase):
         done = self.demo()
         self.assertEqual((done.returncode, done.stderr), (0, ''), done.stdout + done.stderr)
         for expected in ('1 new session', 'duplicate-orders#6', 'PASS: ', 'FAIL: ', 'duplicate-orders#99]',
-                         'VERDICT: KEEP', 'DEMO PASSED'):
+                         'The next turn already answers it', 'Calculated verdict: unproven', 'D | Held.',
+                         'T | Ran 4 tests. OK', 'local tool result confirms four tests passed', 'VERDICT: KEEP', 'DEMO PASSED'):
             self.assertIn(expected, done.stdout)
         self.assertEqual(snapshot(ROOT), before)
         self.assertEqual(sorted(p.relative_to(self.dir).as_posix() for p in self.dir.rglob('*')), ['home', 'tmp'])

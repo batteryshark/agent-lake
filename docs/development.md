@@ -16,6 +16,9 @@ Set `LAKE_PYTHON` to choose another Python 3.11+ interpreter for the launcher.
   for match windows. An index failure can leave a successful import waiting for a retry.
 - **Drafts:** start with a [workload](../workloads/). The [runner](../lake/extraction/run_workload.py)
   selects evidence, renders the prompt and checks a saved or generated answer.
+  [Review](../lake/extraction/review.py) calculates verdicts from parsed labels
+  and displays the selected turns. The runner records line ranges before joining
+  the evidence, so an embedded blank line cannot end a citation.
   [Text handling](../lake/extraction/text.py) keeps speaker labels consistent with
   [project dossiers](../lake/extraction/build_dossier.py).
 
@@ -29,6 +32,13 @@ python3 -B -m unittest discover
 
 Tests use temporary databases and a loopback server. The demo uses saved answers.
 Run `python3 -B -m eval.retrieval_eval --help` for the separate retrieval benchmark.
+
+With `zstd` and `rclone` on `PATH`, `python3 -B -m unittest -v tests.test_backup_restore`
+also exercises a local restore. It copies the demo lake and ACap archive to a temporary
+folder, verifies the manifest, rebuilds search in a new home and checks that
+sync finds the restored archive without duplicating the session. It then rebuilds
+an empty lake from that archive alone and checks the same search result.
+No configured remotes are used. The test skips if either tool is missing.
 
 The source check expects UTF-8 files without caches, databases or generated
 reports. It verifies the reviewed logo by SHA-256. Use `--root DIRECTORY --json`

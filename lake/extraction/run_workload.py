@@ -4,6 +4,7 @@
   lake workload --list
   lake workload --workload project-handoff --project demo --dry-run
   lake workload --workload project-handoff --project demo --answer draft.md
+  lake workload --workload value-triage --project demo --answer triage.json --review
   lake workload --workload value-triage --project demo --model my-model --out triage.json
 
 Shorthand: "list" means --list, and "render NAME" means --workload NAME --dry-run.
@@ -23,9 +24,10 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Iterator
-from dataclasses import dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields
 import datetime
 import difflib
+import hashlib
 import http.client
 import json
 from pathlib import Path
@@ -39,6 +41,7 @@ from typing import Any
 import urllib.error
 import urllib.request
 
+from lake.extraction import review
 from lake.extraction.harvest import check_candidates
 from lake.extraction.text import (
     classify_human_turn,
@@ -55,6 +58,9 @@ from lake.paths import REPO_ROOT, default_lake_db, default_llama_swap_url
 WORKLOADS_DIR = REPO_ROOT / 'workloads'
 MAX_OUTPUT_TOKENS = 8192
 MAX_ACTIONS_PER_TURN = 4
+MAX_ARGUMENT_CHARS = 160
+MAX_RESULT_CHARS = 2000
+REVIEW_WORKLOADS = ('value-triage', 'correction-follow-through')
 # Space kept back from max_chars for the evidence wrapper and coverage notes.
 FRAME_CHARS = 1500
 
@@ -82,8 +88,11 @@ class EvidenceSelector:
     max_sessions: int = 10
     human_only: bool = True  # False adds agent, relay and automation turns
     prefer_session_boundaries: bool = False
+    stratified_arc: bool = False  # Sample direct human turns across the full session arc (early, middle, late)
+    pair_subagents: bool = False  # Include both top-level coordinators and spawned worker sessions together
     include_errors: bool = True
     include_artifacts: bool = False
+    include_metrics: bool = False  # Deterministic SQL telemetry rollup (tokens, duration, compactions, streaks)
     max_chars: int = 40000
     max_turns_per_session: int = 10
     max_turn_chars: int = 800
@@ -270,10 +279,14 @@ def _hits(text: str | None, terms: list[str]) -> int:
     return sum(t in low for t in terms)
 
 
+def _is_worker_session(r: sqlite3.Row) -> bool:
+    return bool(r['parent_session_key'] or r['agent_id'] or ':agent-' in r['session_key'])
+
+
 def _select_sessions(
     con: sqlite3.Connection, projects: list[str], terms: list[str], pinned: list[Citation], limit: int,
 ) -> tuple[list[sqlite3.Row], int, int]:
-    """Best sessions first: pinned, then most query terms, then top-level, then newest.
+    """Best sessions first: pinned, query matches, top-level human sessions, then most recently active.
 
     Sessions that match no term still fill free slots, because a missed correction
     never mentions the rule it broke. Returns (sessions, total, how many matched a term).
@@ -302,7 +315,10 @@ def _select_sessions(
 
     def rank(r: sqlite3.Row) -> tuple:
         key = r['session_key']
-        return (key not in pinned_keys, -score[key], r['parent_session_key'] is not None, -(r['started_ms'] or 0), key)
+        worker = _is_worker_session(r)
+        no_human = (r['human_message_count'] or 0) <= 0
+        latest = r['ended_ms'] or r['started_ms'] or 0
+        return (key not in pinned_keys, -score[key], worker, no_human, -latest, key)
 
     matched = sum(1 for s in score.values() if s)
     return sorted(rows, key=rank)[:max(limit, len(pinned_keys))], len(rows), matched
@@ -331,7 +347,7 @@ def _session_turns(con: sqlite3.Connection, session: sqlite3.Row) -> list[dict[s
         if len(actions) == MAX_ACTIONS_PER_TURN:
             omitted[turn] = omitted.get(turn, 0) + 1
             continue
-        arguments, cut = line_preview(t['arguments_json'], 160)
+        arguments, cut = line_preview(t['arguments_json'], MAX_ARGUMENT_CHARS)
         if cut:
             clipped[turn] = clipped.get(turn, 0) + 1
         actions.append(f'  action: {t["tool_name"]} {arguments} -> {result}')
@@ -350,7 +366,7 @@ def _session_turns(con: sqlite3.Connection, session: sqlite3.Row) -> list[dict[s
         speaker, direct = r['origin_kind'], False
         if speaker == 'human':
             kind = classify_human_turn(
-                text, session['parent_session_key'] is not None, session['title'], r['seq'], 'project')
+                text, _is_worker_session(session), session['title'], r['seq'], 'project')
             direct = kind == 'direct_typed'
             speaker = 'human' if direct else f'not the principal ({kind})'
             text = extract_clean_user_text(text)
@@ -358,6 +374,43 @@ def _session_turns(con: sqlite3.Connection, session: sqlite3.Row) -> list[dict[s
                       'text': text, 'actions': actions, 'omitted_actions': omitted.get(r['turn_id'], 0),
                       'clipped_arguments': clipped.get(r['turn_id'], 0)})
     return turns
+
+
+def _stratified_pick(ordered: list[dict[str, Any]], pinned_seqs: set[int], terms: list[str], limit: int) -> list[dict[str, Any]]:
+    """Select up to `limit` turns evenly across the session timeline, keeping pins and query hits."""
+    if len(ordered) <= limit or limit <= 0:
+        return list(ordered[:max(0, limit)])
+    chosen_seqs: set[int] = set()
+    chosen: list[dict[str, Any]] = []
+
+    def add(t: dict[str, Any]) -> None:
+        if t['seq'] not in chosen_seqs and len(chosen) < limit:
+            chosen_seqs.add(t['seq'])
+            chosen.append(t)
+
+    for t in ordered:
+        if t['seq'] in pinned_seqs:
+            add(t)
+    # Always anchor the start and end of the session arc.
+    add(ordered[0])
+    add(ordered[-1])
+    if terms:
+        hits = sorted((t for t in ordered if _hits(t['text'], terms) > 0),
+                      key=lambda t: (-_hits(t['text'], terms), -t['seq']))
+        for t in hits[:max(1, (limit - len(chosen)) // 2)]:
+            add(t)
+    need = limit - len(chosen)
+    if need > 0:
+        n = len(ordered)
+        for k in range(need):
+            idx = round((k + 1) * (n - 1) / (need + 1))
+            add(ordered[idx])
+        for t in reversed(ordered):
+            if len(chosen) >= limit:
+                break
+            add(t)
+    # Return pins & boundaries first, then chronological order across the arc so _fit keeps spread.
+    return sorted(chosen, key=lambda t: (t['seq'] not in pinned_seqs, t['seq'] not in (ordered[0]['seq'], ordered[-1]['seq']), t['seq']))
 
 
 def _pick_turns(
@@ -379,15 +432,23 @@ def _pick_turns(
     def rank(t: dict[str, Any]) -> tuple:
         return (t['seq'] not in pinned_seqs, boundary.get(t['seq'], 2), -_hits(t['text'], terms), -t['seq'])
 
-    human = sorted((t for t in turns if t['direct'] or t['seq'] in pinned_seqs), key=rank)
+    eligible_human = [t for t in turns if t['direct'] or t['seq'] in pinned_seqs]
     if sel.human_only:
-        return human[:sel.max_turns_per_session]
+        if sel.stratified_arc:
+            return _stratified_pick(eligible_human, pinned_seqs, terms, sel.max_turns_per_session)
+        return sorted(eligible_human, key=rank)[:sel.max_turns_per_session]
 
     # Split the slots so neither side crowds out the other. The turn right after a chosen
     # human turn goes first: it shows what was done about it.
     others = [t for t in turns if not t['direct'] and t['seq'] not in pinned_seqs]
-    slots = max(len(pinned_seqs), (sel.max_turns_per_session + 1) // 2, sel.max_turns_per_session - len(others))
-    human = human[:min(slots, sel.max_turns_per_session)]
+    slots = min(
+        sel.max_turns_per_session,
+        max(len(pinned_seqs), (sel.max_turns_per_session + 1) // 2, sel.max_turns_per_session - len(others)),
+    )
+    if sel.stratified_arc:
+        human = _stratified_pick(eligible_human, pinned_seqs, terms, slots)
+    else:
+        human = sorted(eligible_human, key=rank)[:slots]
     replies = {min((o['seq'] for o in others if o['seq'] > h['seq']), default=None) for h in human}
     others.sort(key=lambda t: (t['seq'] not in boundary, t['seq'] not in replies, *rank(t)))
     others = others[:sel.max_turns_per_session - len(human)]
@@ -432,6 +493,7 @@ def _artifact_entries(
 ) -> tuple[list[str], int, set[str]]:
     """The newest version of each artifact, best query match first."""
     newest: dict[tuple, sqlite3.Row] = {}
+    seen_content: set[tuple[str, str]] = set()
     for r in con.execute(
         f"""
         SELECT a.* FROM harness_artifacts a
@@ -443,8 +505,22 @@ def _artifact_entries(
         """,
         (*projects, *keys, *projects),
     ):
+        text = (r['content_text'] or '').strip()
+        dedup_text = text
+        if r['artifact_kind'] == 'instruction' and text.startswith('{'):
+            try:
+                dedup_text = json.dumps(json.loads(text).get('payload', text), sort_keys=True)
+            except ValueError:
+                pass
+        content_key = (r['artifact_kind'] or '', hashlib.sha256(dedup_text.encode('utf-8')).hexdigest())
+        if text and content_key in seen_content:
+            continue
+        seen_content.add(content_key)
         newest.setdefault((r['harness'], r['host'], r['artifact_kind'], r['relative_path'] or r['name']), r)
-    ordered = sorted(newest.values(), key=lambda r: -_hits(r['content_text'], terms))  # stable: newest first
+    ordered = sorted(
+        newest.values(),
+        key=lambda r: (r['artifact_kind'] == 'instruction', -_hits(r['content_text'], terms)),
+    )  # stable: non-boilerplate project artifacts first, then query matches, then newest
     entries = []
     clipped = set()
     for r in ordered[:sel.max_artifacts]:
@@ -455,6 +531,110 @@ def _artifact_entries(
         if len(content) > sel.max_artifact_chars:
             clipped.add(entry)
     return entries, len(newest), clipped
+
+
+def _metrics_block(con: sqlite3.Connection, projects: list[str]) -> str:
+    """Deterministic SQL telemetry rollup across all sessions in `projects` (never citable)."""
+    rows = con.execute(
+        f"""
+        SELECT session_key, parent_session_key, agent_id, model, harness, host,
+               started_at, ended_at, duration_ms, turn_count, human_message_count,
+               tool_call_count, input_tokens, output_tokens, cache_read_tokens,
+               reasoning_tokens, cost_usd
+        FROM sessions WHERE project_name IN ({_marks(projects)})
+        """,
+        projects,
+    ).fetchall()
+    if not rows:
+        return ''
+    all_keys = [r['session_key'] for r in rows]
+    compactions = dict(con.execute(
+        f"SELECT session_key, COUNT(*) FROM blocks WHERE kind = 'compaction' "
+        f"AND session_key IN ({_marks(all_keys)}) GROUP BY session_key",
+        all_keys,
+    ).fetchall())
+    err_rows = con.execute(
+        f"""
+        SELECT session_key, tool_name, error_text, output_text, exit_code
+        FROM tool_invocations
+        WHERE is_error = 1 AND session_key IN ({_marks(all_keys)})
+        ORDER BY session_key, invocation_id
+        """,
+        all_keys,
+    ).fetchall()
+
+    workers = sum(1 for r in rows if _is_worker_session(r))
+    tot_turns = sum(r['turn_count'] or 0 for r in rows)
+    tot_human = sum(r['human_message_count'] or 0 for r in rows)
+    tot_tools = sum(r['tool_call_count'] or 0 for r in rows)
+    tot_in = sum(r['input_tokens'] or 0 for r in rows)
+    tot_out = sum(r['output_tokens'] or 0 for r in rows)
+    tot_cache = sum(r['cache_read_tokens'] or 0 for r in rows)
+    tot_reason = sum(r['reasoning_tokens'] or 0 for r in rows)
+    tot_cost = sum(r['cost_usd'] or 0.0 for r in rows)
+    tot_comp = sum(compactions.values())
+    starts = [r['started_at'] for r in rows if r['started_at']]
+    ends = [r['ended_at'] for r in rows if r['ended_at']]
+    span = f'{fmt_ts(min(starts))} to {fmt_ts(max(ends))}' if starts and ends else 'unknown'
+
+    lines = [
+        f'- Project totals: {len(rows)} sessions ({len(rows) - workers} top-level, {workers} worker), '
+        f'{tot_turns:,} turns, {tot_human:,} human messages, {tot_tools:,} tool calls '
+        f'({len(err_rows):,} error invocations), {tot_comp:,} compactions; span {span}.',
+        f'- Tokens (all sessions summed): input={tot_in:,}, output={tot_out:,}, '
+        f'cache_read={tot_cache:,}, reasoning={tot_reason:,}; recorded_usd=${tot_cost:,.2f} '
+        '(telemetry/list-price proxy only; flat-rate subscriptions may not bill this as cash).',
+    ]
+
+    heaviest = sorted(
+        rows,
+        key=lambda r: (
+            -(r['turn_count'] or 0),
+            -((r['input_tokens'] or 0) + (r['output_tokens'] or 0) + (r['cache_read_tokens'] or 0)),
+            r['session_key'],
+        ),
+    )[:5]
+    if heaviest:
+        lines.append('- Heaviest sessions (by turns):')
+        for r in heaviest:
+            pct = (100.0 * (r['turn_count'] or 0) / tot_turns) if tot_turns else 0.0
+            dur_m = (r['duration_ms'] or 0) / 60000.0
+            tok = (r['input_tokens'] or 0) + (r['output_tokens'] or 0) + (r['cache_read_tokens'] or 0)
+            c_cnt = compactions.get(r['session_key'], 0)
+            kind = 'worker' if _is_worker_session(r) else 'top-level'
+            lines.append(
+                f"  - {r['session_key']} ({kind}, {r['model'] or 'unknown'}): "
+                f"{r['turn_count'] or 0:,} turns ({pct:.1f}%), {r['tool_call_count'] or 0:,} tools, "
+                f"{c_cnt} compactions, {dur_m:.1f}m, {tok:,} tok"
+            )
+
+    # Cross-session error recurrence + max consecutive retry streak per signature.
+    err_stats: dict[tuple[str, str], dict[str, Any]] = {}
+    prev_key: tuple[str, str, str] | None = None
+    streak = 0
+    for er in err_rows:
+        sig = normalize_error_sig(er['error_text'], er['output_text'], er['exit_code'])
+        k = (er['tool_name'] or 'tool', sig)
+        st = err_stats.setdefault(k, {'hits': 0, 'sessions': set(), 'max_streak': 0})
+        st['hits'] += 1
+        st['sessions'].add(er['session_key'])
+        cur = (er['session_key'], k[0], k[1])
+        streak = streak + 1 if cur == prev_key else 1
+        prev_key = cur
+        if streak > st['max_streak']:
+            st['max_streak'] = streak
+    top_errs = sorted(
+        err_stats.items(),
+        key=lambda kv: (-len(kv[1]['sessions']), -kv[1]['hits'], -kv[1]['max_streak'], kv[0]),
+    )[:8]
+    if top_errs:
+        lines.append('- Recurring error signatures across all project sessions:')
+        for (tool, sig), st in top_errs:
+            lines.append(
+                f"  - {tool}: {sig} — {st['hits']}x across {len(st['sessions'])} session(s), "
+                f"max consecutive streak {st['max_streak']}"
+            )
+    return _quote('\n'.join(lines))
 
 
 def _fit(entries: list[str], budget: int) -> list[str]:
@@ -473,6 +653,11 @@ class Evidence:
     stats: dict[str, Any]
     # Only the displayed part of each conversational turn, without headings or speaker labels.
     turn_text: dict[str, str]
+    # One-based line ranges, including actions. One reference can also have a grouped error.
+    entries: list[tuple[str, range]]
+
+    def cited_lines(self, refs: set[str]) -> list[int]:
+        return [n for ref, lines in self.entries if ref in refs for n in lines]
 
 
 def build_evidence(
@@ -492,7 +677,7 @@ def build_evidence(
 
     headers = {}
     for s in sessions:
-        worker = 'worker session' if s['parent_session_key'] else 'top-level session'
+        worker = 'worker session' if _is_worker_session(s) else 'top-level session'
         headers[s['session_key']] = _quote(
             f"### {s['session_key']}\n{worker}, {fmt_ts(s['started_at'])} to {fmt_ts(s['ended_at'])}, "
             f"model {s['model'] or 'unknown'}, {s['turn_count'] or 0} turns, {s['tool_call_count'] or 0} tool calls\n"
@@ -502,13 +687,51 @@ def build_evidence(
     keys = [s['session_key'] for s in sessions]
     budget -= sum(len(h) + 2 for h in shown_headers)
 
-    # Errors and artifacts get a fixed share at most; turns get everything left.
+    # When a project has deep human-facing main sessions (>20 direct human turns), give them
+    # a wider turn slice before filling remaining budget with subagent workers.
+    per_session_sel = sel
+    main_human_sessions = [s for s in sessions if not _is_worker_session(s) and (s['human_message_count'] or 0) > 20]
+    if main_human_sessions and not sel.pair_subagents:
+        per_session_sel = EvidenceSelector(**{**asdict(sel), 'max_turns_per_session': max(sel.max_turns_per_session, 40)})
+        worker_cap = max(2, sel.max_sessions - len(main_human_sessions))
+        kept_sessions, workers_seen = [], 0
+        for s in sessions:
+            if _is_worker_session(s):
+                if workers_seen >= min(worker_cap, 3):
+                    continue
+                workers_seen += 1
+            kept_sessions.append(s)
+        sessions = kept_sessions
+        keys = [s['session_key'] for s in sessions]
+    elif sel.pair_subagents:
+        # Balance coordinator sessions (up to 3) with heaviest/most-recent worker sessions.
+        all_rows = con.execute(
+            f'SELECT * FROM sessions WHERE project_name IN ({_marks(projects)})', projects,
+        ).fetchall()
+        mains = [s for s in sessions if not _is_worker_session(s)][:3]
+        main_keys = {s['session_key'] for s in mains}
+        worker_rows = sorted(
+            (r for r in all_rows if _is_worker_session(r) and r['session_key'] not in main_keys),
+            key=lambda r: (-(r['turn_count'] or 0), -(r['ended_ms'] or r['started_ms'] or 0), r['session_key']),
+        )[:max(1, sel.max_sessions - len(mains))]
+        sessions = mains + worker_rows
+        keys = [s['session_key'] for s in sessions]
+        for s in sessions:
+            if s['session_key'] not in headers:
+                worker = 'worker session' if _is_worker_session(s) else 'top-level session'
+                headers[s['session_key']] = _quote(
+                    f"### {s['session_key']}\n{worker}, {fmt_ts(s['started_at'])} to {fmt_ts(s['ended_at'])}, "
+                    f"model {s['model'] or 'unknown'}, {s['turn_count'] or 0} turns, {s['tool_call_count'] or 0} tool calls\n"
+                    f"title: {one_line(s['title'], 120) or 'none'}")
+    metrics = _metrics_block(con, projects) if sel.include_metrics else ''
+    if metrics and len(metrics) + 2 > budget // 4:
+        metrics = clip(metrics, max(400, budget // 4 - 2))
     errors, total_errors = _error_entries(con, keys, sel.max_errors) if sel.include_errors else ([], 0)
     errors = _fit(errors, budget // 6)
     artifacts, total_artifacts, clipped_files = (
         _artifact_entries(con, projects, keys, terms, sel) if sel.include_artifacts else ([], 0, set()))
     artifacts = _fit(artifacts, budget // 4)
-    budget -= sum(len(e) + 2 for e in errors + artifacts)
+    budget -= sum(len(e) + 2 for e in errors + artifacts) + (len(metrics) + 2 if metrics else 0)
 
     # Take turns round-robin across sessions, so one long session cannot use up the budget.
     candidates = []
@@ -524,7 +747,8 @@ def build_evidence(
         total_turns += len(turns)
         direct_turns.update((i, t['seq']) for t in turns if t['direct'])
         pinned_seqs = {seq for k, seq in pinned if k == key}
-        for n, t in enumerate(_pick_turns(turns, pinned_seqs, terms, sel)):
+        s_sel = per_session_sel if (not _is_worker_session(s) and (s['human_message_count'] or 0) > 20) else sel
+        for n, t in enumerate(_pick_turns(turns, pinned_seqs, terms, s_sel)):
             if len(t['text'].strip()) > sel.max_turn_chars:
                 clipped_turns.add((i, t['seq']))
             body = '\n'.join([clip(t['text'], sel.max_turn_chars), *t['actions']]).strip()
@@ -553,6 +777,8 @@ def build_evidence(
         parts += ['## Errors (grouped, latest occurrence cited)', *errors]
     if artifacts:
         parts += ['## Saved files (what was written down, not proof of what was done; not citable)', *artifacts]
+    if metrics:
+        parts += ['## Telemetry (deterministic SQL rollup; not citable)', metrics]
 
     stats = {
         'sessions_shown': len(sessions), 'sessions_total': total_sessions,
@@ -575,6 +801,16 @@ def build_evidence(
         notes.append(f'sessions matching a word of the focus: {matched}; the rest are the most recent')
     parts += ['## Coverage', '\n'.join(f'- {n}' for n in notes)]
 
+    # Only a turn or a grouped error starts a part with a reference. Use these
+    # boundaries before joining: a turn can itself contain headings and blank lines.
+    entries = []
+    first = 2  # line 1 opens <evidence>
+    for part in parts:
+        end = first + part.count('\n') + 1
+        if part.startswith('['):
+            entries.append((part.partition(' ')[0], range(first, end)))
+        first = end + 1
+
     # Lake text must not be able to close the wrapper and pose as instructions.
     body = re.sub(r'<(/?)evidence>', r'(\1evidence)', '\n\n'.join(parts), flags=re.I)
     text = f'<evidence>\n{body}\n</evidence>'
@@ -591,7 +827,51 @@ def build_evidence(
     if shortened := sum(entry in clipped_files for entry in artifacts):
         stats['artifacts_clipped'] = shortened
     refs = [f'[{keys[i]}#{seq}]' for i, seq in sorted(visible)]
-    return Evidence(text, stats, {ref: excerpts[ref] for ref in refs})
+    return Evidence(text, stats, {ref: excerpts[ref] for ref in refs}, entries)
+
+
+def local_results(con: sqlite3.Connection, evidence: Evidence, ref: str) -> dict[str, Any]:
+    """Read the same actions as _session_turns, in the same SQLite snapshot and order."""
+    if ref not in evidence.turn_text:
+        raise WorkloadError('--tool-results needs the exact [session_key#seq] of a selected action; '
+                            'a grouped error may cite the response instead of the request')
+    key, seq = ref[1:-1].rsplit('#', 1)
+    # Limit IDs first so SQLite never needs to sort the contents of omitted calls.
+    rows = con.execute(
+        """WITH selected AS (
+               SELECT i.invocation_id, count(*) OVER () AS total
+                 FROM turns request JOIN tool_invocations i
+                   ON i.request_turn_id = request.turn_id AND i.session_key = request.session_key
+                WHERE request.session_key = ? AND request.seq = ?
+                ORDER BY i.invocation_id LIMIT ?
+           )
+           SELECT selected.total, i.tool_name, i.arguments_json, i.status, i.exit_code,
+                  i.is_error, i.credential_masked, i.output_text, i.error_text,
+                  i.response_turn_id, response.seq AS response_seq
+             FROM selected JOIN tool_invocations i USING (invocation_id)
+             LEFT JOIN turns response
+               ON response.turn_id = i.response_turn_id AND response.session_key = i.session_key
+            ORDER BY i.invocation_id""", (key, int(seq), MAX_ACTIONS_PER_TURN))
+    calls = []
+    total = 0
+    for row in rows:
+        total = row['total']
+        if row['response_turn_id'] is not None and row['response_seq'] is None:
+            raise WorkloadError('cannot verify the tool response belongs to the selected session')
+        call = {k: row[k] for k in ('tool_name', 'status', 'is_error', 'exit_code', 'credential_masked', 'response_seq')}
+        call['arguments_preview'], call['arguments_clipped'] = line_preview(row['arguments_json'], MAX_ARGUMENT_CHARS)
+        for field in ('output', 'error'):
+            value = row[field + '_text'] or ''
+            if not isinstance(value, str):
+                raise WorkloadError('stored tool result is not text')
+            # Keep the closing test summary and never splice across a gap.
+            omitted = max(0, len(value) - MAX_RESULT_CHARS)
+            split = MAX_RESULT_CHARS // 2 if omitted else len(value)
+            call[field] = {'head': value[:split], 'omitted_chars': omitted, 'tail': value[split + omitted:]}
+        calls.append(call)
+    if not calls:
+        raise WorkloadError('that turn has no recorded tool requests; choose a turn with an action')
+    return {'request': ref, 'calls': calls, 'omitted_calls': total - len(calls)}
 
 
 # ---------------------------------------------------------------------------
@@ -703,14 +983,25 @@ def _norm_heading(text: str) -> str:
     return text.strip(' *_`:').casefold()
 
 
-def _check_json(w: Workload, text: str, evidence: Evidence) -> tuple[list[str], bool, str]:
-    """Return (problems, is no_output, text to scan for citations)."""
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError('repeated JSON key')
+    return data
+
+
+def _invalid_number(value: str) -> None:
+    raise ValueError('non-finite number')
+
+
+def _check_json(w: Workload, text: str, evidence: Evidence) -> tuple[list[str], bool, str, Any]:
+    """Return problems, abstention, citation text and the proposed verdict."""
     try:
-        data = json.loads(text)
-    except ValueError as exc:
-        return [f'not valid JSON: {exc}'], False, text
+        data = json.loads(text, object_pairs_hook=_unique_keys, parse_constant=_invalid_number)
+    except (ValueError, RecursionError) as exc:
+        return [f'not valid JSON: {exc}'], False, text, None
     if not isinstance(data, dict):
-        return ['JSON answer is not an object'], False, text
+        return ['JSON answer is not an object'], False, text, None
 
     problems = [f'missing JSON key: {k}' for k in w.required_json_keys if k not in data]
     problems += [f'JSON key is empty: {k}' for k in w.required_json_keys
@@ -729,10 +1020,15 @@ def _check_json(w: Workload, text: str, evidence: Evidence) -> tuple[list[str], 
     if not isinstance(refs, list):
         problems.append('evidence_refs must be a list')
         refs = []
-    scan = _strings(data)
+    try:
+        scan = _strings(data)
+    except RecursionError:
+        return ['JSON answer is nested too deeply'], False, text, None
     for ref in refs:
-        bare = ref.strip().removeprefix('[').removesuffix(']') if isinstance(ref, str) else ''
-        if CITATION_RE.fullmatch(bare):
+        bare = ref.strip() if isinstance(ref, str) else ''
+        if bare.startswith('[') and bare.endswith(']'):
+            bare = bare[1:-1]
+        if re.fullmatch(r'[^\s#\[\]]+#\d+', bare):
             scan.append(f'[{bare}]')
         else:
             problems.append('evidence_refs entry is not a citation')
@@ -748,7 +1044,7 @@ def _check_json(w: Workload, text: str, evidence: Evidence) -> tuple[list[str], 
             problems.append('too few citations in evidence_refs')
         else:
             problems += _check_citation_count(w, scan_text)
-    return problems, no_output, scan_text
+    return problems, no_output, scan_text, data.get('verdict')
 
 
 def _check_items(key: str, items: Any, no_output: bool) -> list[str]:
@@ -823,12 +1119,11 @@ def _sections(w: Workload, text: str) -> dict[str, str]:
     return {name: '\n'.join(parts) for name, parts in sections.items()}
 
 
-def _check_opportunities(con: sqlite3.Connection, sections: dict[str, str]) -> list[str]:
-    """Check the arithmetic and cited speaker. A reviewer still judges what the action proves."""
+def _check_opportunities(con: sqlite3.Connection, body: str) -> tuple[list[str], list[dict[str, Any]]]:
+    """Read labels and check cited speakers. A reviewer judges what the action proves."""
     problems = []
-    counts = dict.fromkeys(('observed', 'missed', 'unknown', 'out_of_scope'), 0)
+    tasks = []
     seen = set()
-    body = sections.get('opportunities', '')
     if not body:
         problems.append('write None when there are no opportunities')
     if body.casefold() != 'none':
@@ -836,7 +1131,7 @@ def _check_opportunities(con: sqlite3.Connection, sections: dict[str, str]) -> l
             if not line.strip():
                 continue
             match = re.fullmatch(r'[-*]\s+(\*\*|__|`|)(\w+)\1:\s*(.+)', line.strip())
-            if not match or match[2] not in counts:
+            if not match or match[2] not in review.LABELS:
                 problems.append('expected one classified opportunity per bullet')
                 continue
             _, kind, action = match.groups()
@@ -844,45 +1139,29 @@ def _check_opportunities(con: sqlite3.Connection, sections: dict[str, str]) -> l
             if description in seen:
                 problems.append('duplicate opportunity: count each task once')
             seen.add(description)
-            counts[kind] += 1
             refs, _ = parse_citations(action)
+            tasks.append({'label': kind, 'refs': [f'[{key}#{seq}]' for key, seq in refs]})
             if not refs or not count_words(BRACKET_RE.sub(' ', action)):
                 problems.append(f'{kind} needs a description and citation')
             elif kind in ('observed', 'missed') and turn_exists(con, refs[0]):
                 row = con.execute('SELECT origin_kind FROM turns WHERE session_key = ? AND seq = ?', refs[0]).fetchone()
                 if row[0] != 'agent':
                     problems.append(f'{kind} must cite the agent action first')
-    eligible = counts['observed'] + counts['missed'] + counts['unknown']
-    expected = ', '.join(f'{key}: {value}' for key, value in {'eligible': eligible, **counts}.items())
-    if sections.get('tally') != expected:
-        problems.append(f'tally must match opportunities: {expected}')
-    if counts['missed']:
-        expected_verdict = 'partly held' if counts['observed'] else 'not held'
-    else:
-        expected_verdict = 'held' if counts['observed'] and not counts['unknown'] else 'unproven'
-    verdict = sections.get('verdict', '').lstrip('*_` ').casefold()
-    if not re.match(expected_verdict + r'(?=$|[\s.,:;!*_`—-])', verdict):
-        problems.append(f'verdict must begin with "{expected_verdict}" to match the tally')
-    return problems
+    return problems, tasks
 
 
-def _check_markdown(con: sqlite3.Connection, w: Workload, text: str) -> tuple[list[str], bool, str]:
-    if NO_OUTPUT_RE.match(text):
-        return _check_abstention(w, text), True, text
+def _check_markdown(con: sqlite3.Connection, w: Workload, text: str, sections: dict[str, str]) -> list[str]:
     problems = []
-    sections = _sections(w, text)
     for h in w.required_headings:
         body = sections.get(_norm_heading(h))
         if body is None:
             problems.append(f'missing heading: {h}')
         elif (n := count_words(BRACKET_RE.sub(' ', body))) < w.min_section_words:
             problems.append(f'section too short: {h} has {n} words, need {w.min_section_words}')
-    if w.check_opportunities:
-        problems += _check_opportunities(con, sections)
     if w.required_metadata:
         source = sections.get(_norm_heading(w.verification_heading), '') if w.verification_heading else text
         problems += _check_metadata(con, w, text, parse_citations(source)[0])
-    return problems + _check_citation_count(w, text), False, text
+    return problems + _check_citation_count(w, text)
 
 
 def _check_metadata(
@@ -929,23 +1208,33 @@ def _check_metadata(
 
 def validate_output(
     con: sqlite3.Connection, w: Workload, text: str, evidence: Evidence, finish_reason: str | None = None,
+    *, include_review: bool = False,
 ) -> dict[str, Any]:
     """Check an answer with code only. Every citation must exist in the lake and have been shown."""
     text = text.strip()
+    scan = text
+    no_output = False
+    verdict = None
+    tasks = None
     if not text:
-        problems, no_output, scan = ['answer is empty'], False, ''
+        problems = ['answer is empty']
     elif w.output_format == 'json':
-        problems, no_output, scan = _check_json(w, text, evidence)
+        problems, no_output, scan, verdict = _check_json(w, text, evidence)
+    elif NO_OUTPUT_RE.match(text):
+        no_output = True
+        problems = _check_abstention(w, text)
     else:
-        problems, no_output, scan = _check_markdown(con, w, text)
+        sections = _sections(w, text)
+        problems = _check_markdown(con, w, text, sections)
+        if w.check_opportunities:
+            errors, tasks = _check_opportunities(con, sections.get('opportunities', ''))
+            problems += errors
     if finish_reason == 'length':
         problems.append('answer was cut off at the token limit')
+    elif w.id in REVIEW_WORKLOADS and finish_reason not in (None, 'stop'):
+        problems.append('model did not report finish_reason "stop"')
     if no_output and not w.allow_no_output:
         problems.append('this workload does not allow no_output')
-
-    words = count_words(text)
-    if words > w.max_words:
-        problems.append(f'too long: {words} words, limit {w.max_words}')
 
     citations, malformed = parse_citations(scan)
     if malformed:
@@ -957,8 +1246,33 @@ def validate_output(
         elif (key, seq) not in shown:
             problems.append(f'citation {position} was not in the evidence shown to the model')
 
-    return {'passed': not problems, 'no_output': no_output, 'words': words,
-            'citations': len(citations), 'problems': problems}
+    # Calculate only after all structural and citation checks. A disagreement is
+    # still a rejection; the review shows what the draft's own labels imply.
+    calculation = None
+    if tasks is not None and not problems:
+        calculation = review.Calculation.from_labels([task['label'] for task in tasks])
+        if sections.get('tally') != calculation.tally_line:
+            problems.append(f'tally must match opportunities: {calculation.tally_line}')
+        opening = sections.get('verdict', '').lstrip('*_` ').casefold()
+        if not re.match(calculation.verdict + r'(?=$|[\s.,:;!*_`—-])', opening):
+            problems.append(f'verdict must begin with "{calculation.verdict}" to match the tally')
+
+    words = count_words(text)
+    if words > w.max_words:
+        problems.append(f'too long: {words} words, limit {w.max_words}')
+
+    check = {'passed': not problems, 'no_output': no_output, 'words': words,
+             'citations': len(citations), 'problems': problems}
+    if include_review:
+        refs = {f'[{key}#{seq}]' for key, seq in citations}
+        view = {'evidence': evidence.text, 'cited_lines': evidence.cited_lines(refs)}
+        if w.check_opportunities:
+            view['labels_imply'] = asdict(calculation) if calculation else None
+            view['opportunities'] = tasks if calculation else []
+        else:
+            view['route'] = 'invalid' if problems else verdict
+        check['review'] = view
+    return check
 
 
 # ---------------------------------------------------------------------------
@@ -1003,6 +1317,8 @@ def write_text(path: Path, text: str) -> None:
 
 def run(args: argparse.Namespace) -> int:
     w = find_workload(args.workload)
+    if args.review and (w.id not in REVIEW_WORKLOADS or w != find_workload(w.id)):
+        raise WorkloadError('--review requires the bundled value-triage or correction-follow-through workload')
     projects = list(dict.fromkeys(args.project))
     lake_path = Path(args.lake_db).expanduser()
     if args.out:
@@ -1013,6 +1329,8 @@ def run(args: argparse.Namespace) -> int:
                 raise WorkloadError('--out would overwrite the source lake')
     con = open_ro(lake_path)
     try:
+        if args.tool_results:
+            con.execute('BEGIN')  # offline only: keep selection, validation and results on one snapshot
         evidence = build_evidence(con, w.evidence_selector, projects, args.query)
         stats = evidence.stats
         gaps = [
@@ -1057,10 +1375,17 @@ def run(args: argparse.Namespace) -> int:
         else:
             print(f'{w.label}: sending {stats["chars"]:,} characters of evidence to {args.endpoint}', file=sys.stderr)
             answer, finish_reason = call_model(args.endpoint, args.model, system, user)
-        check = validate_output(con, w, answer, evidence, finish_reason)
+            if finish_reason is None:  # None in validate_output means an offline draft.
+                finish_reason = 'missing'
+        check = validate_output(con, w, answer, evidence, finish_reason, include_review=args.review)
+        if args.tool_results:
+            check['review']['local_tool_results'] = local_results(con, evidence, args.tool_results[0])
     finally:
         con.close()
 
+    prompt_source = 'reconstructed' if args.answer else 'sent'
+    if args.review:
+        result['review'] = check.pop('review') | {'source': prompt_source, 'warnings': warnings}
     saved = None
     save_error = None
     if args.out:
@@ -1071,19 +1396,21 @@ def run(args: argparse.Namespace) -> int:
             saved = None
             save_error = str(exc)
             print(save_error, file=sys.stderr)
+    result |= {'model': args.model, 'validation': check, 'output': answer, 'saved_to': saved}
     if args.json:
-        result |= {'model': args.model, 'validation': check, 'output': answer, 'saved_to': saved}
         if save_error:
             result['save_error'] = save_error
         if args.include_prompt:
-            result['prompt_source'] = 'reconstructed' if args.answer else 'sent'
+            result['prompt_source'] = prompt_source
         print(json.dumps(result, indent=2))
     elif not args.out:
+        display = review.render(result) if args.review else answer
         try:
-            print(answer)
+            print(display)
         except UnicodeEncodeError as exc:
-            print(json.dumps(answer))
-            raise WorkloadError('stdout cannot encode the draft; returned an escaped JSON string') from exc
+            print(json.dumps(display))
+            kind = 'review' if args.review else 'draft'
+            raise WorkloadError(f'stdout cannot encode the {kind}; returned an escaped JSON string') from exc
 
     status = ('PASS (no_output)' if check['no_output'] else 'PASS') if check['passed'] else 'FAIL'
     print(f'{status}: {check["words"]} words, {check["citations"]} citations'
@@ -1123,9 +1450,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument('--dry-run', action='store_true', help='Print the exact prompt and make no network call')
     ap.add_argument('--out', help='Write the answer here (or the prompt, with --dry-run)')
     ap.add_argument('--json', action='store_true', help='Print a machine-readable result to stdout')
+    ap.add_argument('--review', action='store_true',
+                    help='Show private evidence and cited turns for value-triage or correction-follow-through. '
+                         'With --json, include the review in the result. Rebuilds evidence for --answer.')
+    ap.add_argument('--tool-results', metavar='[SESSION#N]', action='append',
+                    help='With --answer --review only: show private stored output for one selected request turn. '
+                         'Quote the bracketed reference. Also included in --json. No model request.')
     ap.add_argument('--include-prompt', action='store_true',
                     help='Include the prompt and potentially private evidence in --json (rebuilt for --answer)')
     args = ap.parse_args(expand_shorthand(sys.argv[1:] if argv is None else argv))
+    if args.tool_results and (not args.review or not args.answer or len(args.tool_results) != 1):
+        ap.error('--tool-results requires --answer --review and accepts one request turn')
+    if args.review and (args.list or args.dry_run):
+        ap.error('--review requires --model or --answer, without --list or --dry-run')
+    if args.review and args.out and not args.json:
+        ap.error('--review prints private evidence to stdout; omit --out or also request --json')
     if args.include_prompt and (not args.json or args.list or args.dry_run):
         ap.error('--include-prompt requires --json and either --model or --answer; render already includes the prompt')
     if not args.list:

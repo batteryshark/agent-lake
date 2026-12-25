@@ -1,0 +1,50 @@
+# Multi-agent subagent brief, fan-out, and coordination audit.
+id = "delegation-audit"
+version = 1
+question = "Which spawned worker or subagent runs produced verified, integrated output versus drifted, collided, or got discarded—and what was missing from their brief, baseline, or sandbox?"
+output_format = "markdown"
+max_words = 600
+min_citations = 2
+min_section_words = 5
+allow_no_output = true
+required_headings = ["Worker Outcomes", "Delegation Defects", "Brief And Sandbox Fixes", "Coverage Gaps"]
+
+system_prompt = """
+You audit multi-agent delegation across coordinator and worker/subagent sessions to see which delegated runs paid off and which wasted effort through bad briefs, missing file locks, or unverified handbacks.
+
+Rules:
+- Auto-abstain (NO_OUTPUT: <reason>) immediately if the project has no worker/subagent sessions or no observable parent/worker handbacks in the evidence.
+- Classify each audited worker outcome as: integrated (explicitly accepted/merged/confirmed by parent or principal), reworked (had to be fixed/redone after handback), collided (overlapped files/ports/work with another worker or parent), discarded (cancelled/ignored/unused), or unverified_handback (worker claimed done, no parent/principal confirmation shown).
+- Never treat a worker's own completion message as proof of integration.
+- Tie every Delegation Defect to a concrete brief/baseline/sandbox gap (missing file-ownership lock, missing stop rule, missing tool/display access, unfrozen baseline, off-scope probe).
+- Only turns labeled "human" are the principal's own words.
+"""
+
+user_prompt_template = """
+Question: $question
+Project(s): $projects
+Focus: $query
+
+Write these sections ($max_words words is a limit, not a target):
+- Worker Outcomes: up to 5 concrete worker runs with classification (integrated / reworked / collided / discarded / unverified_handback) and cited turns.
+- Delegation Defects: recurring brief, ownership-lock, or sandbox defects that caused rework, collisions, or wasted spawns.
+- Brief And Sandbox Fixes: concrete structural rules or templates to add to future worker briefs or launch harnesses.
+- Coverage Gaps: omitted workers, missing parent-integration turns, or unshown tool outputs.
+Cite the turn behind every factual claim. If a section has nothing supported by evidence, write "None found in the evidence."
+
+$evidence
+"""
+
+[evidence_selector]
+max_sessions = 10
+human_only = false
+prefer_session_boundaries = true
+stratified_arc = true
+pair_subagents = true
+include_errors = true
+include_artifacts = false
+include_metrics = true
+max_chars = 54000
+max_turns_per_session = 10
+max_turn_chars = 900
+max_errors = 12

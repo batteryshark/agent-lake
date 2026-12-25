@@ -115,6 +115,56 @@ None found in the evidence.
 It is not shown whether the memory was loaded.
 """
 
+HARNESS_FIX = f"""## Recurring Failures
+Pip ran in a uv-managed repo and failed [{LATER}#2] after the explicit rule [{CORRECTION}].
+## Deterministic Fixes
+Add a preflight wrapper blocking bare pip when pyproject.toml exists; allow explicit override via flag.
+## Verification Checks
+Run the wrapper inside a repo with pyproject.toml and confirm non-zero exit with guidance.
+## Coverage Gaps
+Only two sessions are shown in this fixture.
+"""
+
+OPERATOR_REVIEW = f"""## Steering Traps
+Stating the uv rule in prose without a code lock allowed the next session to run pip [{CORRECTION}] [{LATER}#2].
+## High-Leverage Moves
+Giving a short direct instruction clearly stated the expected package manager [{CORRECTION}].
+## Next-Project Adjustments
+Follow a prose tool rule with a preflight check or wrapper before starting the next session.
+## Coverage Gaps
+Tool output is omitted from this evidence packet.
+"""
+
+SPEND_FORENSICS = f"""## Burn Hotspots
+Session {LATER} ran failed dependency install retries [{LATER}#2] after the earlier rule [{CORRECTION}].
+## Mechanical Waste
+Repeating a failed pip install without checking the installed package manager wasted turns [{LATER}#2].
+## Preventive Caps
+Stop after two identical tool-error signatures and run environment preflight first.
+## Coverage Gaps
+Token counts are zero in this synthetic fixture.
+"""
+
+CLAIM_AUDIT = f"""## Contradicted
+The agent claimed it would add the parser cleanly, yet the install failed [{LATER}#2].
+## Unverified In Window
+Whether the memory note was loaded into the later session is unverified [{LEAD}#3].
+## Verified
+The principal explicitly required uv in this project [{CORRECTION}].
+## Withdraw Or Recheck
+Re-verify that parser is installed via uv before resuming [{CORRECTION}] [{LATER}#2].
+"""
+
+DELEGATION_AUDIT = f"""## Worker Outcomes
+- worker (`{WORKER}`): unverified_handback after receiving a delegated brief [{WORKER}#1].
+## Delegation Defects
+- Missing verification gate: the worker ended without parent confirmation while later work failed [{LATER}#2].
+## Brief And Sandbox Fixes
+Require explicit parent acceptance before closing any delegated worker run [{CORRECTION}].
+## Coverage Gaps
+Only one worker turn is shown in this synthetic fixture.
+"""
+
 PROPOSAL = f"""## Trigger
 The agent is about to run pip install in a project that uses uv [{LATER}#2].
 ## Non-Trigger
@@ -200,11 +250,15 @@ class LoadingTests(WorkloadTestCase):
     def test_shipped_workloads(self):
         paths = sorted(rw.WORKLOADS_DIR.glob('*.toml'))
         expected = {
-            'correction-follow-through': 'markdown', 'eval-harvest': 'json', 'knowledge-article': 'markdown',
-            'project-handoff': 'markdown', 'retro': 'markdown', 'skill-proposal': 'markdown', 'value-triage': 'json'}
+            'claim-audit': 'markdown', 'correction-follow-through': 'markdown', 'delegation-audit': 'markdown',
+            'eval-harvest': 'json', 'harness-fix': 'markdown', 'knowledge-article': 'markdown',
+            'operator-review': 'markdown', 'project-handoff': 'markdown', 'retro': 'markdown',
+            'skill-proposal': 'markdown', 'spend-forensics': 'markdown', 'value-triage': 'json',
+        }
         self.assertEqual(set(expected), {p.stem for p in paths})
+        v2 = {'correction-follow-through', 'eval-harvest', 'knowledge-article', 'project-handoff'}
         for name, fmt in expected.items():
-            version = 1 if name in {'retro', 'skill-proposal', 'value-triage'} else 2
+            version = 2 if name in v2 else 1
             w = rw.find_workload(f'{name}@{version}')
             self.assertEqual((w.id, w.version, w.output_format), (name, version, fmt))
             self.assertTrue(w.allow_no_output)
@@ -454,7 +508,7 @@ class CommandTests(WorkloadTestCase):
     def test_dry_run_makes_no_request(self):
         before = self.db.read_bytes()
         names = [p.stem for p in rw.WORKLOADS_DIR.glob('*.toml')]
-        self.assertEqual(len(names), 7)
+        self.assertEqual(len(names), 12)
         for name in names:
             with self.subTest(name):
                 code, out, _ = self.cli('--workload', name, '--project', 'demo', '--lake-db', str(self.db),
@@ -505,12 +559,17 @@ class CommandTests(WorkloadTestCase):
 
     def test_every_workload_accepts_abstains_and_rejects(self):
         for name, good, abstain in [
+            ('claim-audit', CLAIM_AUDIT, None),
             ('correction-follow-through', FOLLOW_THROUGH, None),
+            ('delegation-audit', DELEGATION_AUDIT, None),
             ('eval-harvest', harvest(), harvest(verdict='no_output', candidates=[])),
+            ('harness-fix', HARNESS_FIX, None),
             ('knowledge-article', ARTICLE, None),
+            ('operator-review', OPERATOR_REVIEW, None),
             ('project-handoff', HANDOFF, None),
             ('retro', RETRO, None),
             ('skill-proposal', PROPOSAL, None),
+            ('spend-forensics', SPEND_FORENSICS, None),
             ('value-triage', triage(), triage(verdict='no_output', reason='Routine.', evidence_refs=[])),
         ]:
             abstain = abstain or 'NO_OUTPUT: nothing here was checked.'
@@ -553,6 +612,133 @@ class CommandTests(WorkloadTestCase):
         # A subheading does not end the section it is in.
         code, _, err = self.run_model('skill-proposal', PROPOSAL.replace(non_trigger, '### Near miss\n' + non_trigger))
         self.assertEqual(code, 0, err)
+
+    def test_stratified_arc_metrics_and_worker_deprioritization(self):
+        # Build a session with 30 direct human turns + a newer :agent- worker + duplicate CLAUDE.md artifacts.
+        con = sqlite3.connect(str(self.db))
+        try:
+            con.execute(
+                "INSERT INTO sessions(session_key, harness, host, native_id, project_name, started_at, ended_at, "
+                "started_ms, ended_ms, turn_count, human_message_count, tool_call_count, input_tokens, output_tokens, "
+                "cache_read_tokens, reasoning_tokens, cost_usd, source_origin) "
+                "VALUES ('claude:hosta:mega', 'claude', 'hosta', 'mega', 'mega', '2026-03-01T00:00:00Z', "
+                "'2026-03-03T00:00:00Z', 1000, 9000, 60, 30, 10, 50000, 12000, 80000, 0, 12.5, 'acap')"
+            )
+            con.execute(
+                "INSERT INTO sessions(session_key, harness, host, native_id, project_name, started_at, ended_at, "
+                "started_ms, ended_ms, turn_count, human_message_count, tool_call_count, source_origin) "
+                "VALUES ('claude:hosta:agent-sub1:deadbeef', 'claude', 'hosta', 'agent-sub1:deadbeef', 'mega', "
+                "'2026-03-03T01:00:00Z', '2026-03-03T02:00:00Z', 9500, 9600, 5, 0, 2, 'acap')"
+            )
+            for i in range(1, 31):
+                cur = con.execute(
+                    "INSERT INTO turns(session_key, seq, timestamp, timestamp_ms, role, origin_kind, text_preview) "
+                    "VALUES ('claude:hosta:mega', ?, ?, ?, 'user', 'human', ?)",
+                    (i, f'2026-03-01T00:{i:02d}:00Z', 1000 + i * 100, f'Human milestone turn {i}'),
+                )
+                con.execute(
+                    "INSERT INTO blocks(session_key, turn_id, ordinal, kind, text) VALUES ('claude:hosta:mega', ?, 0, 'text', ?)",
+                    (cur.lastrowid, f'Human milestone turn {i}'),
+                )
+            for idx, uid in enumerate(('u1', 'u2')):
+                payload = json.dumps({'parentUuid': uid, 'payload': {'files': [{'path': 'CLAUDE.md', 'content': 'same rules'}]}})
+                con.execute(
+                    "INSERT INTO harness_artifacts(session_key, project_name, harness, host, artifact_kind, name, content_text, content_sha256, source_origin) "
+                    "VALUES ('claude:hosta:mega', 'mega', 'claude', 'hosta', 'instruction', ?, ?, ?, 'acap')",
+                    (uid, payload, f'sha-{uid}'),
+                )
+            con.execute(
+                "INSERT INTO harness_artifacts(session_key, project_name, harness, host, artifact_kind, name, content_text, content_sha256, source_origin) "
+                "VALUES ('claude:hosta:mega', 'mega', 'claude', 'hosta', 'memory', 'NOTES.md', 'Project real notes', 'sha-notes', 'acap')"
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        text, stats = self.evidence(
+            projects=('mega',), max_sessions=1, human_only=True, stratified_arc=True,
+            include_artifacts=True, include_metrics=True, max_turns_per_session=6,
+        )
+        # Main human session beat the newer :agent- worker session.
+        self.assertIn('### claude:hosta:mega', text)
+        self.assertNotIn('### claude:hosta:agent-sub1:deadbeef', text)
+        # Stratified arc kept early (#1), middle (~#15), and end (#30).
+        self.assertIn('[claude:hosta:mega#1]', text)
+        self.assertIn('[claude:hosta:mega#30]', text)
+        self.assertTrue(any(f'[claude:hosta:mega#{n}]' in text for n in range(10, 22)))
+        # Inner-payload dedup collapsed the two CLAUDE.md instructions into one, with NOTES.md first.
+        self.assertEqual(text.count('same rules'), 1)
+        self.assertLess(text.index('Project real notes'), text.index('same rules'))
+        # Telemetry rollup emitted exact SQL totals.
+        self.assertIn('## Telemetry (deterministic SQL rollup; not citable)', text)
+        self.assertIn('2 sessions (1 top-level, 1 worker)', text)
+        self.assertIn('recorded_usd=$12.50', text)
+
+    def test_speaker_classification_and_pair_subagents(self):
+        con = sqlite3.connect(str(self.db))
+        try:
+            # Main coordinator + 4 :agent- workers (parent_session_key=None, like real Claude Code subagents).
+            con.execute(
+                "INSERT INTO sessions(session_key, harness, host, native_id, project_name, started_at, ended_at, "
+                "started_ms, ended_ms, turn_count, human_message_count, source_origin) "
+                "VALUES ('claude:hosta:coord', 'claude', 'hosta', 'coord', 'swarm', '2026-03-01T00:00:00Z', "
+                "'2026-03-01T02:00:00Z', 1000, 9000, 4, 2, 'acap')"
+            )
+            for seq, body in [
+                (1, 'Real principal instruction'),
+                (2, '<system-update>\nTask finished\n</system-update>'),
+                (3, '<system-reminder>reminder</system-reminder>'),
+                (4, '<task-notification>done</task-notification>'),
+            ]:
+                cur = con.execute(
+                    "INSERT INTO turns(session_key, seq, timestamp, timestamp_ms, role, origin_kind, text_preview) "
+                    "VALUES ('claude:hosta:coord', ?, ?, ?, 'user', 'human', ?)",
+                    (seq, f'2026-03-01T00:0{seq}:00Z', 1000 + seq, body[:80]),
+                )
+                con.execute(
+                    "INSERT INTO blocks(session_key, turn_id, ordinal, kind, text) VALUES ('claude:hosta:coord', ?, 0, 'text', ?)",
+                    (cur.lastrowid, body),
+                )
+            for i in range(1, 5):
+                skey = f'claude:hosta:agent-w{i}:abc{i}'
+                con.execute(
+                    "INSERT INTO sessions(session_key, harness, host, native_id, project_name, started_at, ended_at, "
+                    "started_ms, ended_ms, turn_count, human_message_count, source_origin) "
+                    "VALUES (?, 'claude', 'hosta', ?, 'swarm', '2026-03-01T01:00:00Z', "
+                    "'2026-03-01T01:30:00Z', ?, ?, ?, 1, 'acap')",
+                    (skey, f'agent-w{i}:abc{i}', 2000 + i, 3000 + i, i * 10),
+                )
+                cur = con.execute(
+                    "INSERT INTO turns(session_key, seq, timestamp, timestamp_ms, role, origin_kind, text_preview) "
+                    "VALUES (?, 1, '2026-03-01T01:00:00Z', ?, 'user', 'human', 'Worker spawn prompt')",
+                    (skey, 2000 + i),
+                )
+                con.execute(
+                    "INSERT INTO blocks(session_key, turn_id, ordinal, kind, text) VALUES (?, ?, 0, 'text', ?)",
+                    (skey, cur.lastrowid, f'Worker {i} spawn prompt'),
+                )
+            con.commit()
+        finally:
+            con.close()
+
+        # Injected system wrappers must not appear in human_only mode; only the real instruction survives.
+        h_text, _ = self.evidence(projects=('swarm',), human_only=True, include_errors=False)
+        self.assertIn('Real principal instruction', h_text)
+        self.assertNotIn('<system-update>', h_text)
+        self.assertNotIn('<system-reminder>', h_text)
+        self.assertNotIn('<task-notification>', h_text)
+        self.assertNotIn('Worker 1 spawn prompt', h_text)
+
+        # pair_subagents balances top-level coordinator + heaviest workers, and labels :agent-* as delegated_brief.
+        p_text, _ = self.evidence(
+            projects=('swarm',), max_sessions=3, human_only=False, pair_subagents=True, include_errors=False,
+        )
+        self.assertIn('### claude:hosta:coord', p_text)
+        self.assertIn('### claude:hosta:agent-w4:abc4', p_text)
+        self.assertIn('### claude:hosta:agent-w3:abc3', p_text)
+        self.assertNotIn('### claude:hosta:agent-w1:abc1', p_text)
+        self.assertIn('not the principal (delegated_brief): Worker 4 spawn prompt', p_text)
+        self.assertIn('not the principal (injected_wrapper): <system-update>', p_text)
 
     def test_correction_requires_agent_action_and_consistent_counts(self):
         emphasized = FOLLOW_THROUGH.replace('- missed:', '- **missed**:')
@@ -726,6 +912,29 @@ class CommandTests(WorkloadTestCase):
         code, _, err = self.run_model('project-handoff', HANDOFF, finish='length')
         self.assertEqual(code, 1)
         self.assertIn('cut off', err)
+
+    def test_ambiguous_json_must_not_route_work(self):
+        for draft in [
+            triage().replace('{', '{"verdict":"no_output",', 1),
+            triage(evidence_refs=[f'[{CORRECTION}']),
+            triage(evidence_refs=[f'{CORRECTION}]']),
+            triage(extra=float('nan')),
+            triage()[:-1] + ',"nested":' + '[' * 1200 + ']' * 1200 + '}',
+            harvest().replace('{', '{"verdict":"no_output",', 1),
+        ]:
+            name = 'eval-harvest' if 'candidates' in draft else 'value-triage'
+            code, out, err = self.run_model(name, draft, '--json')
+            self.assertEqual(code, 1, err)
+            self.assertFalse(json.loads(out)['validation']['passed'])
+
+    def test_no_route_or_calculation_without_normal_model_stop(self):
+        for finish in (None, 'content_filter', 'PRIVATE'):
+            for name, draft in [('value-triage', triage()), ('correction-follow-through', FOLLOW_THROUGH)]:
+                code, _, err = self.run_model(name, draft, finish=finish)
+                self.assertEqual(code, 1, err)
+                self.assertIn('finish_reason', err)
+                self.assertNotIn('PRIVATE', err)
+            self.assertEqual(self.run_model('project-handoff', HANDOFF, finish=finish)[0], 0)
 
     def test_rejected_answer_never_replaces_a_good_one(self):
         out_path = self.dir / 'card.md'

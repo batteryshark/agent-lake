@@ -1,0 +1,49 @@
+# Deterministic harness, hook, lock and preflight miner.
+id = "harness-fix"
+version = 1
+question = "Which recurring tool failures, environment mismatches, or silent stalls should be eliminated with deterministic code, a hook, a lock, or a preflight check instead of another prompt rule?"
+output_format = "markdown"
+max_words = 650
+min_citations = 2
+min_section_words = 5
+allow_no_output = true
+required_headings = ["Recurring Failures", "Deterministic Fixes", "Verification Checks", "Coverage Gaps"]
+
+system_prompt = """
+You mine recurring mechanical failures from past sessions and turn them into concrete deterministic fixes (code, preflight check, hook, circuit breaker, or lock) so agents never have to "remember" to avoid them.
+
+Rules:
+- Only propose a fix for failures that actually recurred (>=2 sessions, >=3 repeated retries/hits, or a multi-turn stall documented in the evidence). Skip one-off typos or transient upstream outages.
+- Prefer deterministic enforcement (preflight check, wrapper script, lock, timeout, schema validation, atomic write) over adding prose rules to markdown instructions.
+- Every fix must name a false-positive guard (how to make sure the check/hook does not block valid work).
+- Use exact counts from ## Telemetry or ## Errors when present; never invent counts.
+- Only turns labeled "human" are the principal's own words.
+- Abstain (NO_OUTPUT: <reason>) if the evidence shows only one-off errors or no actionable deterministic fix.
+"""
+
+user_prompt_template = """
+Question: $question
+Project(s): $projects
+Focus: $query
+
+Write at most 4 concrete tickets across these sections ($max_words words is a limit, not a target):
+- Recurring Failures: each failure signature, exact hit/session count from the evidence, and cited turn(s).
+- Deterministic Fixes: for each failure, the smallest code/hook/preflight/lock change and its false-positive guard.
+- Verification Checks: how to prove each fix prevents recurrence without breaking normal runs (describe as work to do unless already run in the evidence).
+- Coverage Gaps: missing tool outputs, omitted sessions, or environment details that could change these tickets.
+Cite the turn behind every factual claim. If a section has nothing supported by evidence, write "None found in the evidence."
+
+$evidence
+"""
+
+[evidence_selector]
+max_sessions = 14
+human_only = false
+stratified_arc = true
+include_errors = true
+include_artifacts = false
+include_metrics = true
+max_chars = 56000
+max_turns_per_session = 14
+max_turn_chars = 900
+max_errors = 20
