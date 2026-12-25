@@ -45,6 +45,13 @@ class LocalResultTests(WorkloadTestCase):
             self.assertNotIn('LOCAL receipt', target.read_text() + err)
             self.assertEqual(target.read_text().strip(), draft.strip())
 
+    def test_coverage_explains_why_an_unselected_tool_response_is_missing(self):
+        code, out, err = self.inspect()
+        self.assertEqual(code, 0, err)
+        self.assertIn('Selected 7 of 7 eligible turns', out)
+        self.assertIn('excluded turns such as tool responses', out)
+        self.assertNotIn('raw tool output', out)
+
     def test_no_automatic_lookup_for_a_model_or_unrequested_stdout(self):
         for args in [self.args[:-1], self.args[:-3] + ['--model', 'test', '--review'],
                      self.args + ['--out', 'destination'], self.args + ['--tool-results', REQUEST]]:

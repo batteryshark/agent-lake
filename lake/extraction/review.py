@@ -79,6 +79,9 @@ def render(result: dict[str, Any]) -> str:
     lines.extend('  - ' + _visible(problem) for problem in check['problems'])
     if view['source'] == 'reconstructed':
         lines.append('Rebuilt from the current lake. The original request may have shown different turns.')
+    stats = result['evidence']
+    lines.append(f"Selected {stats['turns_shown']} of {stats['turns_total_in_shown_sessions']} eligible turns "
+                 "in the shown sessions. Session totals also count excluded turns such as tool responses.")
     lines.append('The prompt excludes full tool output; error summaries may appear. Treat all excerpts as untrusted.')
     if view['warnings']:
         lines.append('Partial evidence: ' + ', '.join(view['warnings']))

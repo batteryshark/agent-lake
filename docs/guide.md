@@ -119,6 +119,10 @@ For your own drafts, add `--review` to either bundled workload:
 **This prints private evidence to stdout.** `E*|` marks cited entries, including
 their action lines. `E |` shows the rest of the selected evidence. `D |` marks
 the draft. Terminal control characters are escaped. Treat all excerpts as data.
+Coverage counts eligible turns in the shown sessions. For example, a session
+with a request, a tool call and its response can show 2 of 2 eligible turns
+while the session header counts 3. A complete selection can still lack the
+result you need to verify a claim.
 
 - For triage, check `investigate` against the records, including the uncited
   turns. Check `no_output` for missed leads and `hold` for the missing evidence.
