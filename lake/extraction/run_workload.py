@@ -4,6 +4,7 @@
   lake workload --list
   lake workload --workload project-handoff --project demo --dry-run
   lake workload --workload project-handoff --project demo --answer draft.md
+  lake workload --workload value-triage --project demo --answer triage.json --review
   lake workload --workload value-triage --project demo --model my-model --out triage.json
 
 Shorthand: "list" means --list, and "render NAME" means --workload NAME --dry-run.
@@ -23,7 +24,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Iterator
-from dataclasses import dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields
 import datetime
 import difflib
 import http.client
@@ -39,6 +40,7 @@ from typing import Any
 import urllib.error
 import urllib.request
 
+from lake.extraction import review
 from lake.extraction.harvest import check_candidates
 from lake.extraction.text import (
     classify_human_turn,
@@ -474,6 +476,11 @@ class Evidence:
     stats: dict[str, Any]
     # Only the displayed part of each conversational turn, without headings or speaker labels.
     turn_text: dict[str, str]
+    # One-based line ranges, including actions. One reference can also have a grouped error.
+    entries: list[tuple[str, range]]
+
+    def cited_lines(self, refs: set[str]) -> list[int]:
+        return [n for ref, lines in self.entries if ref in refs for n in lines]
 
 
 def build_evidence(
@@ -576,6 +583,16 @@ def build_evidence(
         notes.append(f'sessions matching a word of the focus: {matched}; the rest are the most recent')
     parts += ['## Coverage', '\n'.join(f'- {n}' for n in notes)]
 
+    # Only a turn or a grouped error starts a part with a reference. Use these
+    # boundaries before joining: a turn can itself contain headings and blank lines.
+    entries = []
+    first = 2  # line 1 opens <evidence>
+    for part in parts:
+        end = first + part.count('\n') + 1
+        if part.startswith('['):
+            entries.append((part.partition(' ')[0], range(first, end)))
+        first = end + 1
+
     # Lake text must not be able to close the wrapper and pose as instructions.
     body = re.sub(r'<(/?)evidence>', r'(\1evidence)', '\n\n'.join(parts), flags=re.I)
     text = f'<evidence>\n{body}\n</evidence>'
@@ -592,7 +609,7 @@ def build_evidence(
     if shortened := sum(entry in clipped_files for entry in artifacts):
         stats['artifacts_clipped'] = shortened
     refs = [f'[{keys[i]}#{seq}]' for i, seq in sorted(visible)]
-    return Evidence(text, stats, {ref: excerpts[ref] for ref in refs})
+    return Evidence(text, stats, {ref: excerpts[ref] for ref in refs}, entries)
 
 
 # ---------------------------------------------------------------------------
@@ -840,12 +857,11 @@ def _sections(w: Workload, text: str) -> dict[str, str]:
     return {name: '\n'.join(parts) for name, parts in sections.items()}
 
 
-def _check_opportunities(con: sqlite3.Connection, sections: dict[str, str]) -> list[str]:
-    """Check the arithmetic and cited speaker. A reviewer still judges what the action proves."""
+def _check_opportunities(con: sqlite3.Connection, body: str) -> tuple[list[str], list[dict[str, Any]]]:
+    """Read labels and check cited speakers. A reviewer judges what the action proves."""
     problems = []
-    counts = dict.fromkeys(('observed', 'missed', 'unknown', 'out_of_scope'), 0)
+    tasks = []
     seen = set()
-    body = sections.get('opportunities', '')
     if not body:
         problems.append('write None when there are no opportunities')
     if body.casefold() != 'none':
@@ -853,7 +869,7 @@ def _check_opportunities(con: sqlite3.Connection, sections: dict[str, str]) -> l
             if not line.strip():
                 continue
             match = re.fullmatch(r'[-*]\s+(\*\*|__|`|)(\w+)\1:\s*(.+)', line.strip())
-            if not match or match[2] not in counts:
+            if not match or match[2] not in review.LABELS:
                 problems.append('expected one classified opportunity per bullet')
                 continue
             _, kind, action = match.groups()
@@ -861,45 +877,29 @@ def _check_opportunities(con: sqlite3.Connection, sections: dict[str, str]) -> l
             if description in seen:
                 problems.append('duplicate opportunity: count each task once')
             seen.add(description)
-            counts[kind] += 1
             refs, _ = parse_citations(action)
+            tasks.append({'label': kind, 'refs': [f'[{key}#{seq}]' for key, seq in refs]})
             if not refs or not count_words(BRACKET_RE.sub(' ', action)):
                 problems.append(f'{kind} needs a description and citation')
             elif kind in ('observed', 'missed') and turn_exists(con, refs[0]):
                 row = con.execute('SELECT origin_kind FROM turns WHERE session_key = ? AND seq = ?', refs[0]).fetchone()
                 if row[0] != 'agent':
                     problems.append(f'{kind} must cite the agent action first')
-    eligible = counts['observed'] + counts['missed'] + counts['unknown']
-    expected = ', '.join(f'{key}: {value}' for key, value in {'eligible': eligible, **counts}.items())
-    if sections.get('tally') != expected:
-        problems.append(f'tally must match opportunities: {expected}')
-    if counts['missed']:
-        expected_verdict = 'partly held' if counts['observed'] else 'not held'
-    else:
-        expected_verdict = 'held' if counts['observed'] and not counts['unknown'] else 'unproven'
-    verdict = sections.get('verdict', '').lstrip('*_` ').casefold()
-    if not re.match(expected_verdict + r'(?=$|[\s.,:;!*_`—-])', verdict):
-        problems.append(f'verdict must begin with "{expected_verdict}" to match the tally')
-    return problems
+    return problems, tasks
 
 
-def _check_markdown(con: sqlite3.Connection, w: Workload, text: str) -> tuple[list[str], bool, str]:
-    if NO_OUTPUT_RE.match(text):
-        return _check_abstention(w, text), True, text
+def _check_markdown(con: sqlite3.Connection, w: Workload, text: str, sections: dict[str, str]) -> list[str]:
     problems = []
-    sections = _sections(w, text)
     for h in w.required_headings:
         body = sections.get(_norm_heading(h))
         if body is None:
             problems.append(f'missing heading: {h}')
         elif (n := count_words(BRACKET_RE.sub(' ', body))) < w.min_section_words:
             problems.append(f'section too short: {h} has {n} words, need {w.min_section_words}')
-    if w.check_opportunities:
-        problems += _check_opportunities(con, sections)
     if w.required_metadata:
         source = sections.get(_norm_heading(w.verification_heading), '') if w.verification_heading else text
         problems += _check_metadata(con, w, text, parse_citations(source)[0])
-    return problems + _check_citation_count(w, text), False, text
+    return problems + _check_citation_count(w, text)
 
 
 def _check_metadata(
@@ -946,25 +946,33 @@ def _check_metadata(
 
 def validate_output(
     con: sqlite3.Connection, w: Workload, text: str, evidence: Evidence, finish_reason: str | None = None,
+    *, include_review: bool = False,
 ) -> dict[str, Any]:
     """Check an answer with code only. Every citation must exist in the lake and have been shown."""
     text = text.strip()
+    scan = text
+    no_output = False
+    verdict = None
+    tasks = None
     if not text:
-        problems, no_output, scan = ['answer is empty'], False, ''
+        problems = ['answer is empty']
     elif w.output_format == 'json':
         problems, no_output, scan, verdict = _check_json(w, text, evidence)
+    elif NO_OUTPUT_RE.match(text):
+        no_output = True
+        problems = _check_abstention(w, text)
     else:
-        problems, no_output, scan = _check_markdown(con, w, text)
+        sections = _sections(w, text)
+        problems = _check_markdown(con, w, text, sections)
+        if w.check_opportunities:
+            errors, tasks = _check_opportunities(con, sections.get('opportunities', ''))
+            problems += errors
     if finish_reason == 'length':
         problems.append('answer was cut off at the token limit')
     elif w.id in REVIEW_WORKLOADS and finish_reason not in (None, 'stop'):
         problems.append('model did not report finish_reason "stop"')
     if no_output and not w.allow_no_output:
         problems.append('this workload does not allow no_output')
-
-    words = count_words(text)
-    if words > w.max_words:
-        problems.append(f'too long: {words} words, limit {w.max_words}')
 
     citations, malformed = parse_citations(scan)
     if malformed:
@@ -976,8 +984,33 @@ def validate_output(
         elif (key, seq) not in shown:
             problems.append(f'citation {position} was not in the evidence shown to the model')
 
-    return {'passed': not problems, 'no_output': no_output, 'words': words,
-            'citations': len(citations), 'problems': problems}
+    # Calculate only after all structural and citation checks. A disagreement is
+    # still a rejection; the review shows what the draft's own labels imply.
+    calculation = None
+    if tasks is not None and not problems:
+        calculation = review.Calculation.from_labels([task['label'] for task in tasks])
+        if sections.get('tally') != calculation.tally_line:
+            problems.append(f'tally must match opportunities: {calculation.tally_line}')
+        opening = sections.get('verdict', '').lstrip('*_` ').casefold()
+        if not re.match(calculation.verdict + r'(?=$|[\s.,:;!*_`—-])', opening):
+            problems.append(f'verdict must begin with "{calculation.verdict}" to match the tally')
+
+    words = count_words(text)
+    if words > w.max_words:
+        problems.append(f'too long: {words} words, limit {w.max_words}')
+
+    check = {'passed': not problems, 'no_output': no_output, 'words': words,
+             'citations': len(citations), 'problems': problems}
+    if include_review:
+        refs = {f'[{key}#{seq}]' for key, seq in citations}
+        view = {'evidence': evidence.text, 'cited_lines': evidence.cited_lines(refs)}
+        if w.check_opportunities:
+            view['labels_imply'] = asdict(calculation) if calculation else None
+            view['opportunities'] = tasks if calculation else []
+        else:
+            view['route'] = 'invalid' if problems else verdict
+        check['review'] = view
+    return check
 
 
 # ---------------------------------------------------------------------------
@@ -1022,6 +1055,8 @@ def write_text(path: Path, text: str) -> None:
 
 def run(args: argparse.Namespace) -> int:
     w = find_workload(args.workload)
+    if args.review and (w.id not in REVIEW_WORKLOADS or w != find_workload(w.id)):
+        raise WorkloadError('--review requires the bundled value-triage or correction-follow-through workload')
     projects = list(dict.fromkeys(args.project))
     lake_path = Path(args.lake_db).expanduser()
     if args.out:
@@ -1078,10 +1113,13 @@ def run(args: argparse.Namespace) -> int:
             answer, finish_reason = call_model(args.endpoint, args.model, system, user)
             if finish_reason is None:  # None in validate_output means an offline draft.
                 finish_reason = 'missing'
-        check = validate_output(con, w, answer, evidence, finish_reason)
+        check = validate_output(con, w, answer, evidence, finish_reason, include_review=args.review)
     finally:
         con.close()
 
+    prompt_source = 'reconstructed' if args.answer else 'sent'
+    if args.review:
+        result['review'] = check.pop('review') | {'source': prompt_source, 'warnings': warnings}
     saved = None
     save_error = None
     if args.out:
@@ -1092,19 +1130,21 @@ def run(args: argparse.Namespace) -> int:
             saved = None
             save_error = str(exc)
             print(save_error, file=sys.stderr)
+    result |= {'model': args.model, 'validation': check, 'output': answer, 'saved_to': saved}
     if args.json:
-        result |= {'model': args.model, 'validation': check, 'output': answer, 'saved_to': saved}
         if save_error:
             result['save_error'] = save_error
         if args.include_prompt:
-            result['prompt_source'] = 'reconstructed' if args.answer else 'sent'
+            result['prompt_source'] = prompt_source
         print(json.dumps(result, indent=2))
     elif not args.out:
+        display = review.render(result) if args.review else answer
         try:
-            print(answer)
+            print(display)
         except UnicodeEncodeError as exc:
-            print(json.dumps(answer))
-            raise WorkloadError('stdout cannot encode the draft; returned an escaped JSON string') from exc
+            print(json.dumps(display))
+            kind = 'review' if args.review else 'draft'
+            raise WorkloadError(f'stdout cannot encode the {kind}; returned an escaped JSON string') from exc
 
     status = ('PASS (no_output)' if check['no_output'] else 'PASS') if check['passed'] else 'FAIL'
     print(f'{status}: {check["words"]} words, {check["citations"]} citations'
@@ -1144,9 +1184,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument('--dry-run', action='store_true', help='Print the exact prompt and make no network call')
     ap.add_argument('--out', help='Write the answer here (or the prompt, with --dry-run)')
     ap.add_argument('--json', action='store_true', help='Print a machine-readable result to stdout')
+    ap.add_argument('--review', action='store_true',
+                    help='Show private evidence and cited turns for value-triage or correction-follow-through. '
+                         'With --json, include the review in the result. Rebuilds evidence for --answer.')
     ap.add_argument('--include-prompt', action='store_true',
                     help='Include the prompt and potentially private evidence in --json (rebuilt for --answer)')
     args = ap.parse_args(expand_shorthand(sys.argv[1:] if argv is None else argv))
+    if args.review and (args.list or args.dry_run):
+        ap.error('--review requires --model or --answer, without --list or --dry-run')
+    if args.review and args.out and not args.json:
+        ap.error('--review prints private evidence to stdout; omit --out or also request --json')
     if args.include_prompt and (not args.json or args.list or args.dry_run):
         ap.error('--include-prompt requires --json and either --model or --answer; render already includes the prompt')
     if not args.list:

@@ -66,6 +66,12 @@ Rows with a name such as `retro@1` have a file in `workloads/`. `run_workload.py
 | `NO_OUTPUT` is one line with a reason. Each `eval-harvest` candidate supplies a fixture, pass and fail checks, and exact quotes for failure and correct behavior. The same excerpt from the same turn cannot fill both roles. | Whether abstaining was right, what the quotes prove and whether the test distinguishes a real fix. A displayed action can show a command without its result. |
 
 Citations without square brackets, and markdown links such as `[text#1](url)`, are not checked.
+Entries in the JSON `evidence_refs` list are always checked, with bare or paired
+brackets. JSON drafts with repeated keys, `NaN` or `Infinity` are rejected.
+For `value-triage` and `correction-follow-through`, a model response must report
+`finish_reason: "stop"`. A missing or unexpected finish reason rejects the draft
+even when the text looks complete. These checks apply with or without
+[`--review`](guide.md#review-a-correction-or-triage-decision).
 
 For a handoff, each selected session gives priority to its first and last direct human turns and its latest other turn. This keeps a late reversal or result in view even when only the original request repeats the search terms. Explicit `--query` citations take priority. The turn and character limits still apply. Check the coverage counts and inspect omitted material before acting on an incomplete record.
 

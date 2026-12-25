@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the whole lake workflow on an invented conversation, offline, in a temporary directory.
 
-Everything runs through bin/lake. It checks two saved answers in examples/demo/ without a model or server.
+Everything runs through bin/lake. It checks saved answers in examples/demo/ without a model or server.
 Your own lake, settings and home directory are never read. Exits 0 only if every step passes.
 """
 from __future__ import annotations
@@ -103,6 +103,21 @@ def run(work: Path) -> None:
     expect((work / 'bad.md.rejected').is_file(), 'the rejected answer was not preserved')
     expect(f'[{SESSION}#99]' in (work / 'bad.md.rejected').read_text(), 'missing invented turn')
     print(f'The invented citation [{SESSION}#99] was rejected.')
+
+    triage = lake('workload', '--workload', 'value-triage', '--project', 'order-export',
+                  '--answer', 'examples/demo/triage.json', '--review').stdout
+    cited = f'E*| [{SESSION}#5]'
+    decision = f'E | [{SESSION}#6]'
+    expect(cited in triage and decision in triage, 'the failure and the uncited human decision must both be visible')
+    print('The draft asks which key to use. The next turn already answers it:')
+    print(*[line for line in triage.splitlines() if line.startswith((cited, decision))], sep='\n')
+
+    correction = lake('workload', '--workload', 'correction-follow-through', '--project', 'order-export',
+                      '--answer', 'examples/demo/correction-wrong-verdict.md', '--review', code=1).stdout
+    expect('Calculated verdict: unproven' in correction and 'D | Held.' in correction,
+           'the rejected draft and calculated verdict should disagree')
+    print('The immediate fix gives us no independent test of the rule:')
+    print(*[line for line in correction.splitlines() if line.startswith(('  Calculated verdict:', 'D | Held.'))], sep='\n')
 
     compared = lake('bench', '--compare', 'examples/demo/bench-baseline.json', 'examples/demo/bench-variant.json').stdout
     print(compared.rstrip())

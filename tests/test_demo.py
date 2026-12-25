@@ -46,6 +46,7 @@ class DemoTests(unittest.TestCase):
         done = self.demo()
         self.assertEqual((done.returncode, done.stderr), (0, ''), done.stdout + done.stderr)
         for expected in ('1 new session', 'duplicate-orders#6', 'PASS: ', 'FAIL: ', 'duplicate-orders#99]',
+                         'The next turn already answers it', 'Calculated verdict: unproven', 'D | Held.',
                          'VERDICT: KEEP', 'DEMO PASSED'):
             self.assertIn(expected, done.stdout)
         self.assertEqual(snapshot(ROOT), before)

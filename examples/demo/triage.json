@@ -1,0 +1,6 @@
+{
+  "verdict": "investigate",
+  "reason": "Deduplicating by timestamp dropped a real order. Which key should the exporter use?",
+  "evidence_refs": ["[claude:demo-host:duplicate-orders#5]"],
+  "coverage_gaps": []
+}

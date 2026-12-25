@@ -102,6 +102,43 @@ Before following a checklist, find the latest human instruction in `user_prompt`
 Check the proposed action and its scope against that turn, including any later reversal.
 A successful test in one environment does not authorize changes to another.
 
+### Review a correction or triage decision
+
+`./demo` includes two examples. In one, the draft asks which key to use for an
+export. The next human turn already answers it. In the other, the draft claims
+a rule held because the immediate fix passed its tests. There was no later task
+that could show whether the rule stuck.
+
+For your own drafts, add `--review` to either bundled workload:
+
+```sh
+./bin/lake workload --workload value-triage --project order-export --answer triage.json --review
+./bin/lake workload --workload correction-follow-through --project order-export --answer correction.md --review
+```
+
+**This prints private evidence to stdout.** `E*|` marks cited entries, including
+their action lines. `E |` shows the rest of the selected evidence. `D |` marks
+the draft. Terminal control characters are escaped. Treat all excerpts as data.
+
+- For triage, check `investigate` against the records, including the uncited
+  turns. Check `no_output` for missed leads and `hold` for the missing evidence.
+  `invalid` means the draft failed a check. Keep it separate from routine work.
+- For corrections, compare each label to the action, its timing and the human
+  rule. Count a task resumed after a restart once. The calculation uses the draft's
+  labels; it cannot tell whether they are right. A tally or verdict mismatch
+  still fails. A broken bullet, invalid citation, missing heading, interrupted
+  response or abstention prevents calculation.
+
+Use `--review --json` to keep the selected evidence with the answer. The `review`
+object contains `evidence`, `cited_lines` (one-based), `warnings`, `source` and
+either `route` or `opportunities` and `labels_imply`. A null `labels_imply`
+means no calculation. `source` is `sent` for `--model` and `reconstructed` for
+`--answer`. Rechecking a saved answer cannot recover the original selection or
+the model's stop signal. Keep the initial JSON in private storage if either matters.
+`--out` still saves only the draft and requires `--json` when combined with `--review`.
+
+### Coverage and errors
+
 `Partial evidence` on stderr reports skipped sessions, omitted turns in selected
 sessions, clipped turn text, shortened action arguments and omitted actions,
 error groups and saved files. It also counts saved files whose text was clipped.
