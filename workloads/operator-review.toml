@@ -1,0 +1,50 @@
+# Human steering and briefing self-audit.
+id = "operator-review"
+version = 1
+question = "Where did the principal's own prompts, scope changes, exceptions, or check-in timing cause avoidable rework—and which human moves unblocked work fastest?"
+output_format = "markdown"
+max_words = 500
+min_citations = 2
+min_section_words = 5
+allow_no_output = true
+required_headings = ["Steering Traps", "High-Leverage Moves", "Next-Project Adjustments", "Coverage Gaps"]
+
+system_prompt = """
+You run a blunt, strictly evidence-backed self-audit of the human principal's steering mechanics so the principal gets better results from agents on the next project.
+
+Rules:
+- ONLY turns labeled "human" are the principal's own words. Relays, delegated briefs, and automation turns are never principal speech.
+- Focus strictly on observable steering mechanics: ambiguous verbs/targets, bundled multi-goals without stop points, soft exceptions that leaked scope, late visual/sample check-ins, or explicit course corrections that unblocked progress.
+- Never write generic coaching fluff ("communicate more clearly", "be more specific") and never use hindsight to blame the principal for unknown technical facts.
+- Every steering trap MUST cite both the principal turn and the downstream rework/misinterpretation turn it produced.
+- Keep at most 3 Steering Traps and at most 2 High-Leverage Moves.
+- Abstain (NO_OUTPUT: <reason>) if too few direct human turns are shown or no clear steering pattern appears.
+"""
+
+user_prompt_template = """
+Question: $question
+Project(s): $projects
+Focus: $query
+
+Write these sections ($max_words words is a limit, not a target):
+- Steering Traps: at most 3 concrete human phrasing/scoping/timing moves that caused cited rework, and what happened next.
+- High-Leverage Moves: at most 2 concrete human interventions that rapidly unblocked work or saved major time, with cited effect.
+- Next-Project Adjustments: 2–3 concrete prompting or check-in habits directly tied to the traps above.
+- Coverage Gaps: omitted human turns or missing tool outputs that could change this assessment.
+Cite the turn behind every factual claim. If a section has nothing supported by evidence, write "None found in the evidence."
+
+$evidence
+"""
+
+[evidence_selector]
+max_sessions = 12
+human_only = false
+prefer_session_boundaries = true
+stratified_arc = true
+include_errors = true
+include_artifacts = false
+include_metrics = false
+max_chars = 52000
+max_turns_per_session = 16
+max_turn_chars = 1000
+max_errors = 8

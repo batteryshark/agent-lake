@@ -27,6 +27,7 @@ from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field, fields
 import datetime
 import difflib
+import hashlib
 import http.client
 import json
 from pathlib import Path
@@ -87,8 +88,11 @@ class EvidenceSelector:
     max_sessions: int = 10
     human_only: bool = True  # False adds agent, relay and automation turns
     prefer_session_boundaries: bool = False
+    stratified_arc: bool = False  # Sample direct human turns across the full session arc (early, middle, late)
+    pair_subagents: bool = False  # Include both top-level coordinators and spawned worker sessions together
     include_errors: bool = True
     include_artifacts: bool = False
+    include_metrics: bool = False  # Deterministic SQL telemetry rollup (tokens, duration, compactions, streaks)
     max_chars: int = 40000
     max_turns_per_session: int = 10
     max_turn_chars: int = 800
@@ -275,10 +279,14 @@ def _hits(text: str | None, terms: list[str]) -> int:
     return sum(t in low for t in terms)
 
 
+def _is_worker_session(r: sqlite3.Row) -> bool:
+    return bool(r['parent_session_key'] or r['agent_id'] or ':agent-' in r['session_key'])
+
+
 def _select_sessions(
     con: sqlite3.Connection, projects: list[str], terms: list[str], pinned: list[Citation], limit: int,
 ) -> tuple[list[sqlite3.Row], int, int]:
-    """Best sessions first: pinned, then most query terms, then top-level, then newest.
+    """Best sessions first: pinned, query matches, top-level human sessions, then most recently active.
 
     Sessions that match no term still fill free slots, because a missed correction
     never mentions the rule it broke. Returns (sessions, total, how many matched a term).
@@ -307,7 +315,10 @@ def _select_sessions(
 
     def rank(r: sqlite3.Row) -> tuple:
         key = r['session_key']
-        return (key not in pinned_keys, -score[key], r['parent_session_key'] is not None, -(r['started_ms'] or 0), key)
+        worker = _is_worker_session(r)
+        no_human = (r['human_message_count'] or 0) <= 0
+        latest = r['ended_ms'] or r['started_ms'] or 0
+        return (key not in pinned_keys, -score[key], worker, no_human, -latest, key)
 
     matched = sum(1 for s in score.values() if s)
     return sorted(rows, key=rank)[:max(limit, len(pinned_keys))], len(rows), matched
@@ -355,7 +366,7 @@ def _session_turns(con: sqlite3.Connection, session: sqlite3.Row) -> list[dict[s
         speaker, direct = r['origin_kind'], False
         if speaker == 'human':
             kind = classify_human_turn(
-                text, session['parent_session_key'] is not None, session['title'], r['seq'], 'project')
+                text, _is_worker_session(session), session['title'], r['seq'], 'project')
             direct = kind == 'direct_typed'
             speaker = 'human' if direct else f'not the principal ({kind})'
             text = extract_clean_user_text(text)
@@ -363,6 +374,43 @@ def _session_turns(con: sqlite3.Connection, session: sqlite3.Row) -> list[dict[s
                       'text': text, 'actions': actions, 'omitted_actions': omitted.get(r['turn_id'], 0),
                       'clipped_arguments': clipped.get(r['turn_id'], 0)})
     return turns
+
+
+def _stratified_pick(ordered: list[dict[str, Any]], pinned_seqs: set[int], terms: list[str], limit: int) -> list[dict[str, Any]]:
+    """Select up to `limit` turns evenly across the session timeline, keeping pins and query hits."""
+    if len(ordered) <= limit or limit <= 0:
+        return list(ordered[:max(0, limit)])
+    chosen_seqs: set[int] = set()
+    chosen: list[dict[str, Any]] = []
+
+    def add(t: dict[str, Any]) -> None:
+        if t['seq'] not in chosen_seqs and len(chosen) < limit:
+            chosen_seqs.add(t['seq'])
+            chosen.append(t)
+
+    for t in ordered:
+        if t['seq'] in pinned_seqs:
+            add(t)
+    # Always anchor the start and end of the session arc.
+    add(ordered[0])
+    add(ordered[-1])
+    if terms:
+        hits = sorted((t for t in ordered if _hits(t['text'], terms) > 0),
+                      key=lambda t: (-_hits(t['text'], terms), -t['seq']))
+        for t in hits[:max(1, (limit - len(chosen)) // 2)]:
+            add(t)
+    need = limit - len(chosen)
+    if need > 0:
+        n = len(ordered)
+        for k in range(need):
+            idx = round((k + 1) * (n - 1) / (need + 1))
+            add(ordered[idx])
+        for t in reversed(ordered):
+            if len(chosen) >= limit:
+                break
+            add(t)
+    # Return pins & boundaries first, then chronological order across the arc so _fit keeps spread.
+    return sorted(chosen, key=lambda t: (t['seq'] not in pinned_seqs, t['seq'] not in (ordered[0]['seq'], ordered[-1]['seq']), t['seq']))
 
 
 def _pick_turns(
@@ -384,15 +432,23 @@ def _pick_turns(
     def rank(t: dict[str, Any]) -> tuple:
         return (t['seq'] not in pinned_seqs, boundary.get(t['seq'], 2), -_hits(t['text'], terms), -t['seq'])
 
-    human = sorted((t for t in turns if t['direct'] or t['seq'] in pinned_seqs), key=rank)
+    eligible_human = [t for t in turns if t['direct'] or t['seq'] in pinned_seqs]
     if sel.human_only:
-        return human[:sel.max_turns_per_session]
+        if sel.stratified_arc:
+            return _stratified_pick(eligible_human, pinned_seqs, terms, sel.max_turns_per_session)
+        return sorted(eligible_human, key=rank)[:sel.max_turns_per_session]
 
     # Split the slots so neither side crowds out the other. The turn right after a chosen
     # human turn goes first: it shows what was done about it.
     others = [t for t in turns if not t['direct'] and t['seq'] not in pinned_seqs]
-    slots = max(len(pinned_seqs), (sel.max_turns_per_session + 1) // 2, sel.max_turns_per_session - len(others))
-    human = human[:min(slots, sel.max_turns_per_session)]
+    slots = min(
+        sel.max_turns_per_session,
+        max(len(pinned_seqs), (sel.max_turns_per_session + 1) // 2, sel.max_turns_per_session - len(others)),
+    )
+    if sel.stratified_arc:
+        human = _stratified_pick(eligible_human, pinned_seqs, terms, slots)
+    else:
+        human = sorted(eligible_human, key=rank)[:slots]
     replies = {min((o['seq'] for o in others if o['seq'] > h['seq']), default=None) for h in human}
     others.sort(key=lambda t: (t['seq'] not in boundary, t['seq'] not in replies, *rank(t)))
     others = others[:sel.max_turns_per_session - len(human)]
@@ -437,6 +493,7 @@ def _artifact_entries(
 ) -> tuple[list[str], int, set[str]]:
     """The newest version of each artifact, best query match first."""
     newest: dict[tuple, sqlite3.Row] = {}
+    seen_content: set[tuple[str, str]] = set()
     for r in con.execute(
         f"""
         SELECT a.* FROM harness_artifacts a
@@ -448,8 +505,22 @@ def _artifact_entries(
         """,
         (*projects, *keys, *projects),
     ):
+        text = (r['content_text'] or '').strip()
+        dedup_text = text
+        if r['artifact_kind'] == 'instruction' and text.startswith('{'):
+            try:
+                dedup_text = json.dumps(json.loads(text).get('payload', text), sort_keys=True)
+            except ValueError:
+                pass
+        content_key = (r['artifact_kind'] or '', hashlib.sha256(dedup_text.encode('utf-8')).hexdigest())
+        if text and content_key in seen_content:
+            continue
+        seen_content.add(content_key)
         newest.setdefault((r['harness'], r['host'], r['artifact_kind'], r['relative_path'] or r['name']), r)
-    ordered = sorted(newest.values(), key=lambda r: -_hits(r['content_text'], terms))  # stable: newest first
+    ordered = sorted(
+        newest.values(),
+        key=lambda r: (r['artifact_kind'] == 'instruction', -_hits(r['content_text'], terms)),
+    )  # stable: non-boilerplate project artifacts first, then query matches, then newest
     entries = []
     clipped = set()
     for r in ordered[:sel.max_artifacts]:
@@ -460,6 +531,110 @@ def _artifact_entries(
         if len(content) > sel.max_artifact_chars:
             clipped.add(entry)
     return entries, len(newest), clipped
+
+
+def _metrics_block(con: sqlite3.Connection, projects: list[str]) -> str:
+    """Deterministic SQL telemetry rollup across all sessions in `projects` (never citable)."""
+    rows = con.execute(
+        f"""
+        SELECT session_key, parent_session_key, agent_id, model, harness, host,
+               started_at, ended_at, duration_ms, turn_count, human_message_count,
+               tool_call_count, input_tokens, output_tokens, cache_read_tokens,
+               reasoning_tokens, cost_usd
+        FROM sessions WHERE project_name IN ({_marks(projects)})
+        """,
+        projects,
+    ).fetchall()
+    if not rows:
+        return ''
+    all_keys = [r['session_key'] for r in rows]
+    compactions = dict(con.execute(
+        f"SELECT session_key, COUNT(*) FROM blocks WHERE kind = 'compaction' "
+        f"AND session_key IN ({_marks(all_keys)}) GROUP BY session_key",
+        all_keys,
+    ).fetchall())
+    err_rows = con.execute(
+        f"""
+        SELECT session_key, tool_name, error_text, output_text, exit_code
+        FROM tool_invocations
+        WHERE is_error = 1 AND session_key IN ({_marks(all_keys)})
+        ORDER BY session_key, invocation_id
+        """,
+        all_keys,
+    ).fetchall()
+
+    workers = sum(1 for r in rows if _is_worker_session(r))
+    tot_turns = sum(r['turn_count'] or 0 for r in rows)
+    tot_human = sum(r['human_message_count'] or 0 for r in rows)
+    tot_tools = sum(r['tool_call_count'] or 0 for r in rows)
+    tot_in = sum(r['input_tokens'] or 0 for r in rows)
+    tot_out = sum(r['output_tokens'] or 0 for r in rows)
+    tot_cache = sum(r['cache_read_tokens'] or 0 for r in rows)
+    tot_reason = sum(r['reasoning_tokens'] or 0 for r in rows)
+    tot_cost = sum(r['cost_usd'] or 0.0 for r in rows)
+    tot_comp = sum(compactions.values())
+    starts = [r['started_at'] for r in rows if r['started_at']]
+    ends = [r['ended_at'] for r in rows if r['ended_at']]
+    span = f'{fmt_ts(min(starts))} to {fmt_ts(max(ends))}' if starts and ends else 'unknown'
+
+    lines = [
+        f'- Project totals: {len(rows)} sessions ({len(rows) - workers} top-level, {workers} worker), '
+        f'{tot_turns:,} turns, {tot_human:,} human messages, {tot_tools:,} tool calls '
+        f'({len(err_rows):,} error invocations), {tot_comp:,} compactions; span {span}.',
+        f'- Tokens (all sessions summed): input={tot_in:,}, output={tot_out:,}, '
+        f'cache_read={tot_cache:,}, reasoning={tot_reason:,}; recorded_usd=${tot_cost:,.2f} '
+        '(telemetry/list-price proxy only; flat-rate subscriptions may not bill this as cash).',
+    ]
+
+    heaviest = sorted(
+        rows,
+        key=lambda r: (
+            -(r['turn_count'] or 0),
+            -((r['input_tokens'] or 0) + (r['output_tokens'] or 0) + (r['cache_read_tokens'] or 0)),
+            r['session_key'],
+        ),
+    )[:5]
+    if heaviest:
+        lines.append('- Heaviest sessions (by turns):')
+        for r in heaviest:
+            pct = (100.0 * (r['turn_count'] or 0) / tot_turns) if tot_turns else 0.0
+            dur_m = (r['duration_ms'] or 0) / 60000.0
+            tok = (r['input_tokens'] or 0) + (r['output_tokens'] or 0) + (r['cache_read_tokens'] or 0)
+            c_cnt = compactions.get(r['session_key'], 0)
+            kind = 'worker' if _is_worker_session(r) else 'top-level'
+            lines.append(
+                f"  - {r['session_key']} ({kind}, {r['model'] or 'unknown'}): "
+                f"{r['turn_count'] or 0:,} turns ({pct:.1f}%), {r['tool_call_count'] or 0:,} tools, "
+                f"{c_cnt} compactions, {dur_m:.1f}m, {tok:,} tok"
+            )
+
+    # Cross-session error recurrence + max consecutive retry streak per signature.
+    err_stats: dict[tuple[str, str], dict[str, Any]] = {}
+    prev_key: tuple[str, str, str] | None = None
+    streak = 0
+    for er in err_rows:
+        sig = normalize_error_sig(er['error_text'], er['output_text'], er['exit_code'])
+        k = (er['tool_name'] or 'tool', sig)
+        st = err_stats.setdefault(k, {'hits': 0, 'sessions': set(), 'max_streak': 0})
+        st['hits'] += 1
+        st['sessions'].add(er['session_key'])
+        cur = (er['session_key'], k[0], k[1])
+        streak = streak + 1 if cur == prev_key else 1
+        prev_key = cur
+        if streak > st['max_streak']:
+            st['max_streak'] = streak
+    top_errs = sorted(
+        err_stats.items(),
+        key=lambda kv: (-len(kv[1]['sessions']), -kv[1]['hits'], -kv[1]['max_streak'], kv[0]),
+    )[:8]
+    if top_errs:
+        lines.append('- Recurring error signatures across all project sessions:')
+        for (tool, sig), st in top_errs:
+            lines.append(
+                f"  - {tool}: {sig} — {st['hits']}x across {len(st['sessions'])} session(s), "
+                f"max consecutive streak {st['max_streak']}"
+            )
+    return _quote('\n'.join(lines))
 
 
 def _fit(entries: list[str], budget: int) -> list[str]:
@@ -502,7 +677,7 @@ def build_evidence(
 
     headers = {}
     for s in sessions:
-        worker = 'worker session' if s['parent_session_key'] else 'top-level session'
+        worker = 'worker session' if _is_worker_session(s) else 'top-level session'
         headers[s['session_key']] = _quote(
             f"### {s['session_key']}\n{worker}, {fmt_ts(s['started_at'])} to {fmt_ts(s['ended_at'])}, "
             f"model {s['model'] or 'unknown'}, {s['turn_count'] or 0} turns, {s['tool_call_count'] or 0} tool calls\n"
@@ -512,13 +687,51 @@ def build_evidence(
     keys = [s['session_key'] for s in sessions]
     budget -= sum(len(h) + 2 for h in shown_headers)
 
-    # Errors and artifacts get a fixed share at most; turns get everything left.
+    # When a project has deep human-facing main sessions (>20 direct human turns), give them
+    # a wider turn slice before filling remaining budget with subagent workers.
+    per_session_sel = sel
+    main_human_sessions = [s for s in sessions if not _is_worker_session(s) and (s['human_message_count'] or 0) > 20]
+    if main_human_sessions and not sel.pair_subagents:
+        per_session_sel = EvidenceSelector(**{**asdict(sel), 'max_turns_per_session': max(sel.max_turns_per_session, 40)})
+        worker_cap = max(2, sel.max_sessions - len(main_human_sessions))
+        kept_sessions, workers_seen = [], 0
+        for s in sessions:
+            if _is_worker_session(s):
+                if workers_seen >= min(worker_cap, 3):
+                    continue
+                workers_seen += 1
+            kept_sessions.append(s)
+        sessions = kept_sessions
+        keys = [s['session_key'] for s in sessions]
+    elif sel.pair_subagents:
+        # Balance coordinator sessions (up to 3) with heaviest/most-recent worker sessions.
+        all_rows = con.execute(
+            f'SELECT * FROM sessions WHERE project_name IN ({_marks(projects)})', projects,
+        ).fetchall()
+        mains = [s for s in sessions if not _is_worker_session(s)][:3]
+        main_keys = {s['session_key'] for s in mains}
+        worker_rows = sorted(
+            (r for r in all_rows if _is_worker_session(r) and r['session_key'] not in main_keys),
+            key=lambda r: (-(r['turn_count'] or 0), -(r['ended_ms'] or r['started_ms'] or 0), r['session_key']),
+        )[:max(1, sel.max_sessions - len(mains))]
+        sessions = mains + worker_rows
+        keys = [s['session_key'] for s in sessions]
+        for s in sessions:
+            if s['session_key'] not in headers:
+                worker = 'worker session' if _is_worker_session(s) else 'top-level session'
+                headers[s['session_key']] = _quote(
+                    f"### {s['session_key']}\n{worker}, {fmt_ts(s['started_at'])} to {fmt_ts(s['ended_at'])}, "
+                    f"model {s['model'] or 'unknown'}, {s['turn_count'] or 0} turns, {s['tool_call_count'] or 0} tool calls\n"
+                    f"title: {one_line(s['title'], 120) or 'none'}")
+    metrics = _metrics_block(con, projects) if sel.include_metrics else ''
+    if metrics and len(metrics) + 2 > budget // 4:
+        metrics = clip(metrics, max(400, budget // 4 - 2))
     errors, total_errors = _error_entries(con, keys, sel.max_errors) if sel.include_errors else ([], 0)
     errors = _fit(errors, budget // 6)
     artifacts, total_artifacts, clipped_files = (
         _artifact_entries(con, projects, keys, terms, sel) if sel.include_artifacts else ([], 0, set()))
     artifacts = _fit(artifacts, budget // 4)
-    budget -= sum(len(e) + 2 for e in errors + artifacts)
+    budget -= sum(len(e) + 2 for e in errors + artifacts) + (len(metrics) + 2 if metrics else 0)
 
     # Take turns round-robin across sessions, so one long session cannot use up the budget.
     candidates = []
@@ -534,7 +747,8 @@ def build_evidence(
         total_turns += len(turns)
         direct_turns.update((i, t['seq']) for t in turns if t['direct'])
         pinned_seqs = {seq for k, seq in pinned if k == key}
-        for n, t in enumerate(_pick_turns(turns, pinned_seqs, terms, sel)):
+        s_sel = per_session_sel if (not _is_worker_session(s) and (s['human_message_count'] or 0) > 20) else sel
+        for n, t in enumerate(_pick_turns(turns, pinned_seqs, terms, s_sel)):
             if len(t['text'].strip()) > sel.max_turn_chars:
                 clipped_turns.add((i, t['seq']))
             body = '\n'.join([clip(t['text'], sel.max_turn_chars), *t['actions']]).strip()
@@ -563,6 +777,8 @@ def build_evidence(
         parts += ['## Errors (grouped, latest occurrence cited)', *errors]
     if artifacts:
         parts += ['## Saved files (what was written down, not proof of what was done; not citable)', *artifacts]
+    if metrics:
+        parts += ['## Telemetry (deterministic SQL rollup; not citable)', metrics]
 
     stats = {
         'sessions_shown': len(sessions), 'sessions_total': total_sessions,

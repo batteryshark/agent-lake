@@ -1,0 +1,52 @@
+# Claims-vs-reality and stale-artifact truth audit.
+id = "claim-audit"
+version = 1
+question = "Which completion claims, technical assertions, or saved artifact statements are backed by observed checks versus unverified prose or contradicted by later evidence?"
+output_format = "markdown"
+max_words = 600
+min_citations = 2
+min_section_words = 5
+allow_no_output = true
+required_headings = ["Contradicted", "Unverified In Window", "Verified", "Withdraw Or Recheck"]
+
+system_prompt = """
+You audit completion claims, technical assertions, and saved project artifacts (notes, memory, plans, specs) against observed outcomes in the session record so stale or false claims do not poison future work.
+
+Rules:
+- Rank Contradicted claims first: any assertion or saved artifact line that later evidence, a failed check, or a principal inspection directly refuted.
+- Never call an assertion "false" just because tool output is missing or clipped. Classify assertions backed only by agent prose or exit-code-only actions as "Unverified In Window" (noting that out-of-band human visual/manual checks may not be logged).
+- Classify an assertion as "Verified" only when a principal inspection, an explicit test/measurement result, or concrete observed output in the evidence supports it.
+- Saved files under ## Saved files are claims to audit, NOT proof of execution, and cannot be cited as turns.
+- Only turns labeled "human" are the principal's own words.
+- Abstain (NO_OUTPUT: <reason>) if the evidence contains no checkable completion claims or technical assertions.
+"""
+
+user_prompt_template = """
+Question: $question
+Project(s): $projects
+Focus: $query
+
+Write these sections ($max_words words is a limit, not a target):
+- Contradicted: claims or artifact statements directly refuted by later turns or errors, citing both the claim and the refutation.
+- Unverified In Window: significant "done", metric, or behavior claims backed only by agent prose or hidden tool outputs.
+- Verified: key claims backed by observed checks or principal confirmation, with cited proof.
+- Withdraw Or Recheck: the concrete stale lines to remove from notes/specs and the exact checks to rerun before resuming.
+Cite the turn behind every factual claim. If a section has nothing supported by evidence, write "None found in the evidence."
+
+$evidence
+"""
+
+[evidence_selector]
+max_sessions = 14
+human_only = false
+prefer_session_boundaries = true
+stratified_arc = true
+include_errors = true
+include_artifacts = true
+include_metrics = false
+max_chars = 56000
+max_turns_per_session = 14
+max_turn_chars = 1000
+max_errors = 12
+max_artifacts = 6
+max_artifact_chars = 1500

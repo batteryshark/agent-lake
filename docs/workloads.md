@@ -1,6 +1,6 @@
 # Extraction Workload Catalog & Acceptance Criteria
 
-The seven versioned workloads ship in `workloads/`. The other entries are design questions for researchers. Start with `bin/lake workload list` to see what you can run.
+The twelve versioned workloads ship in `workloads/`. The other entries are design questions for researchers. Start with `bin/lake workload list` to see what you can run.
 
 ---
 
@@ -24,9 +24,9 @@ The seven versioned workloads ship in `workloads/`. The other entries are design
 | **Event & chronology** | Episode → UTC-ordered observations, turning points, parallel lanes, gaps | Preserve order and clock uncertainty; no causal claim from proximity alone. |
 | **Judgment & intervention** | Decision → goal, options, first proposer, approver, relayer, executor, witness, first observable effect | Search both sides of preceding 24h; allow `unknown` credit; never credit relays/delegated briefs as principal speech. |
 | **Constraint history** | Rule → origin, authorized scope, edits, survival across restarts/handoffs | Trace actual authority; an agent repeating a rule in a note cannot elevate its owner or scope. |
-| **Claims vs. reality** | Report → asserted outcome, corresponding test/artifact, observed result, contradiction or gap | Match the same revision & environment; process exit code `0` or agent prose alone is insufficient. |
+| **Claims vs. reality** (`claim-audit@1`) | Report → asserted outcome, corresponding test/artifact, observed result, contradiction or gap | Match the same revision & environment; process exit code `0` or agent prose alone is insufficient. |
 | **Methods & dead ends** | Attempt → prerequisites, procedure, result, reason for stopping, reopen condition | Distinguish *failed a discriminating test* from *abandoned for time/access/tooling*. |
-| **Coordination & cost** | Work interval → delays, retries, handoffs, wall time vs. worker time, cost | Deduplicate counts; separate recorded provider charges from list-price API-equivalent estimates. |
+| **Coordination & cost** (`spend-forensics@1`, `delegation-audit@1`) | Work interval → delays, retries, handoffs, wall time vs. worker time, cost; subagent outcomes & brief defects | Deduplicate counts; separate recorded provider charges from list-price API-equivalent estimates; never treat a worker's own completion message as proof of parent integration. |
 
 ### B. Refinement & Generalization (Testing interpretations & persistence)
 
@@ -50,7 +50,8 @@ The seven versioned workloads ship in `workloads/`. The other entries are design
 | **Knowledge article / How-to** (`knowledge-article@2`) | What question can a reader answer or procedure reproduce under stated conditions? | Markdown + edition metadata (owner, applicability, verification method/date, review trigger, supersession). |
 | **Skill or papercut proposal** (`skill-proposal@1`) | When should an agent act differently, when should it abstain, and how do we test it? | Trigger, non-trigger, procedure, pitfalls, paired A/B + removal test. |
 | **Benchmark lead** (`eval-harvest@2` drafts them) | Can we distinguish correct from plausible-but-wrong cleanly? | Frozen task inputs, independent oracle (never leaked into candidate input), good + plausible-wrong controls, cost/time limits. |
-| **Tool / harness issue** | Can deterministic code eliminate the need to remember this? | Repro + code fix + post-fix recheck. |
+| **Tool / harness issue** (`harness-fix@1`) | Can deterministic code eliminate the need to remember this? | Repro + deterministic code/preflight fix + verification check (`<= 650` words). |
+| **Operator steering review** (`operator-review@1`) | Which principal steering habits helped versus triggered churn? | Steering traps, high-leverage moves, next-project adjustments (`<= 600` words). |
 | **Explainer / narrative** | What does a human audience need to see and hear? | Cited evidence selection, scene/paragraph refs, media gaps. |
 
 ### What a PASS means
@@ -73,7 +74,7 @@ For `value-triage` and `correction-follow-through`, a model response must report
 even when the text looks complete. These checks apply with or without
 [`--review`](guide.md#review-a-correction-or-triage-decision).
 
-For a handoff, each selected session gives priority to its first and last direct human turns and its latest other turn. This keeps a late reversal or result in view even when only the original request repeats the search terms. Explicit `--query` citations take priority. The turn and character limits still apply. Check the coverage counts and inspect omitted material before acting on an incomplete record.
+For a handoff, each selected session gives priority to its first and last direct human turns and its latest other turn. This keeps a late reversal or result in view even when only the original request repeats the search terms. Workloads with `stratified_arc = true` sample evenly across early, middle, and late direct human turns in long sessions; `include_metrics = true` appends a deterministic read-only SQL telemetry rollup (totals, compactions, heaviest sessions, cross-session error recurrence, and max retry streaks); and `pair_subagents = true` balances top-level coordinator sessions with their heaviest worker sessions. Explicit `--query` citations take priority. The turn and character limits still apply. Check the coverage counts and inspect omitted material before acting on an incomplete record.
 
 To see each verdict on invented evidence, with no model: `python3 examples/retro/replay.py`.
 

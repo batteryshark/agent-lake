@@ -82,11 +82,13 @@ keep a snapshot if you need to reproduce a decision later.
 ./bin/lake workload --workload project-handoff --project order-export --answer draft.md --out checked.md
 ```
 
-The seven questions cover `value-triage`, `correction-follow-through`, `project-handoff`,
-`retro`, `skill-proposal`, `knowledge-article` and `eval-harvest`. Each prompt specifies
-how to abstain. The checker validates structure, length and bracketed references such
-as `[session_key#6]`. A citation can resolve and still contradict the claim. Review the
-source and any missing evidence before using the result. See the
+The twelve shipped workloads cover `value-triage`, `correction-follow-through`,
+`project-handoff`, `retro`, `skill-proposal`, `knowledge-article`, `eval-harvest`,
+`harness-fix`, `operator-review`, `spend-forensics`, `claim-audit`, and
+`delegation-audit`. Each prompt specifies how to abstain. The checker validates
+structure, length and bracketed references such as `[session_key#6]`. A citation
+can resolve and still contradict the claim. Review the source and any missing
+evidence before using the result. See the
 [workload catalog](workloads.md) for the limits of each check.
 
 To keep the draft and evidence together for a reviewer, add `--json --include-prompt`.

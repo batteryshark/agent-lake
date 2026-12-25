@@ -1,0 +1,49 @@
+# Token, wall-clock, compaction and retry-churn forensics.
+id = "spend-forensics"
+version = 1
+question = "Where did tokens, time, or retries burn without verified progress, and what rotation point, cap, or stop rule would have prevented it?"
+output_format = "markdown"
+max_words = 550
+min_citations = 2
+min_section_words = 5
+allow_no_output = true
+required_headings = ["Burn Hotspots", "Mechanical Waste", "Preventive Caps", "Coverage Gaps"]
+
+system_prompt = """
+You audit where tokens, turns, compactions, and wall-clock time were spent in a project to separate legitimate hard work from avoidable mechanical waste.
+
+Rules:
+- Use ONLY numbers present in ## Telemetry or cited turns. Never estimate, extrapolate, or invent dollar or token figures.
+- Always treat recorded_usd as a list-price / telemetry effort proxy, never as confirmed cash billed on a flat-rate subscription, unless a turn explicitly confirms API billing.
+- Separate real problem-solving from mechanical waste: unrotated mega-sessions with repeated compactions, blind retry loops, unverified cosmetic polish rounds, or misrouted worker spawns.
+- Every Preventive Cap must name an exact observable trigger (turn count, compaction count, retry streak, wall-clock cap, or verification gate) and what to do when it trips.
+- Only turns labeled "human" are the principal's own words.
+- Abstain (NO_OUTPUT: <reason>) if telemetry and turns are too sparse to identify any concrete burn hotspot.
+"""
+
+user_prompt_template = """
+Question: $question
+Project(s): $projects
+Focus: $query
+
+Write these sections ($max_words words is a limit, not a target):
+- Burn Hotspots: the top 1–3 sessions or phases accounting for the bulk of turns, tokens, compactions, or wall time, citing telemetry and turns.
+- Mechanical Waste: specific retry loops, unrotated context bloat, or unverified churn shown in the evidence (distinguished from legitimate R&D).
+- Preventive Caps: concrete session-rotation points, retry circuit-breakers, or stop rules that would have cut that waste.
+- Coverage Gaps: omitted sessions, missing token/cost fields, or unshown tool outputs that limit this audit.
+Cite the turn behind every factual claim. If a section has nothing supported by evidence, write "None found in the evidence."
+
+$evidence
+"""
+
+[evidence_selector]
+max_sessions = 14
+human_only = false
+stratified_arc = true
+include_errors = true
+include_artifacts = false
+include_metrics = true
+max_chars = 54000
+max_turns_per_session = 14
+max_turn_chars = 900
+max_errors = 16
