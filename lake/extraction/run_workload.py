@@ -55,6 +55,7 @@ from lake.paths import REPO_ROOT, default_lake_db, default_llama_swap_url
 WORKLOADS_DIR = REPO_ROOT / 'workloads'
 MAX_OUTPUT_TOKENS = 8192
 MAX_ACTIONS_PER_TURN = 4
+REVIEW_WORKLOADS = ('value-triage', 'correction-follow-through')
 # Space kept back from max_chars for the evidence wrapper and coverage notes.
 FRAME_CHARS = 1500
 
@@ -703,14 +704,25 @@ def _norm_heading(text: str) -> str:
     return text.strip(' *_`:').casefold()
 
 
-def _check_json(w: Workload, text: str, evidence: Evidence) -> tuple[list[str], bool, str]:
-    """Return (problems, is no_output, text to scan for citations)."""
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError('repeated JSON key')
+    return data
+
+
+def _invalid_number(value: str) -> None:
+    raise ValueError('non-finite number')
+
+
+def _check_json(w: Workload, text: str, evidence: Evidence) -> tuple[list[str], bool, str, Any]:
+    """Return problems, abstention, citation text and the proposed verdict."""
     try:
-        data = json.loads(text)
-    except ValueError as exc:
-        return [f'not valid JSON: {exc}'], False, text
+        data = json.loads(text, object_pairs_hook=_unique_keys, parse_constant=_invalid_number)
+    except (ValueError, RecursionError) as exc:
+        return [f'not valid JSON: {exc}'], False, text, None
     if not isinstance(data, dict):
-        return ['JSON answer is not an object'], False, text
+        return ['JSON answer is not an object'], False, text, None
 
     problems = [f'missing JSON key: {k}' for k in w.required_json_keys if k not in data]
     problems += [f'JSON key is empty: {k}' for k in w.required_json_keys
@@ -729,10 +741,15 @@ def _check_json(w: Workload, text: str, evidence: Evidence) -> tuple[list[str], 
     if not isinstance(refs, list):
         problems.append('evidence_refs must be a list')
         refs = []
-    scan = _strings(data)
+    try:
+        scan = _strings(data)
+    except RecursionError:
+        return ['JSON answer is nested too deeply'], False, text, None
     for ref in refs:
-        bare = ref.strip().removeprefix('[').removesuffix(']') if isinstance(ref, str) else ''
-        if CITATION_RE.fullmatch(bare):
+        bare = ref.strip() if isinstance(ref, str) else ''
+        if bare.startswith('[') and bare.endswith(']'):
+            bare = bare[1:-1]
+        if re.fullmatch(r'[^\s#\[\]]+#\d+', bare):
             scan.append(f'[{bare}]')
         else:
             problems.append('evidence_refs entry is not a citation')
@@ -748,7 +765,7 @@ def _check_json(w: Workload, text: str, evidence: Evidence) -> tuple[list[str], 
             problems.append('too few citations in evidence_refs')
         else:
             problems += _check_citation_count(w, scan_text)
-    return problems, no_output, scan_text
+    return problems, no_output, scan_text, data.get('verdict')
 
 
 def _check_items(key: str, items: Any, no_output: bool) -> list[str]:
@@ -935,11 +952,13 @@ def validate_output(
     if not text:
         problems, no_output, scan = ['answer is empty'], False, ''
     elif w.output_format == 'json':
-        problems, no_output, scan = _check_json(w, text, evidence)
+        problems, no_output, scan, verdict = _check_json(w, text, evidence)
     else:
         problems, no_output, scan = _check_markdown(con, w, text)
     if finish_reason == 'length':
         problems.append('answer was cut off at the token limit')
+    elif w.id in REVIEW_WORKLOADS and finish_reason not in (None, 'stop'):
+        problems.append('model did not report finish_reason "stop"')
     if no_output and not w.allow_no_output:
         problems.append('this workload does not allow no_output')
 
@@ -1057,6 +1076,8 @@ def run(args: argparse.Namespace) -> int:
         else:
             print(f'{w.label}: sending {stats["chars"]:,} characters of evidence to {args.endpoint}', file=sys.stderr)
             answer, finish_reason = call_model(args.endpoint, args.model, system, user)
+            if finish_reason is None:  # None in validate_output means an offline draft.
+                finish_reason = 'missing'
         check = validate_output(con, w, answer, evidence, finish_reason)
     finally:
         con.close()

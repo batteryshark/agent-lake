@@ -727,6 +727,29 @@ class CommandTests(WorkloadTestCase):
         self.assertEqual(code, 1)
         self.assertIn('cut off', err)
 
+    def test_ambiguous_json_must_not_route_work(self):
+        for draft in [
+            triage().replace('{', '{"verdict":"no_output",', 1),
+            triage(evidence_refs=[f'[{CORRECTION}']),
+            triage(evidence_refs=[f'{CORRECTION}]']),
+            triage(extra=float('nan')),
+            triage()[:-1] + ',"nested":' + '[' * 1200 + ']' * 1200 + '}',
+            harvest().replace('{', '{"verdict":"no_output",', 1),
+        ]:
+            name = 'eval-harvest' if 'candidates' in draft else 'value-triage'
+            code, out, err = self.run_model(name, draft, '--json')
+            self.assertEqual(code, 1, err)
+            self.assertFalse(json.loads(out)['validation']['passed'])
+
+    def test_no_route_or_calculation_without_normal_model_stop(self):
+        for finish in (None, 'content_filter', 'PRIVATE'):
+            for name, draft in [('value-triage', triage()), ('correction-follow-through', FOLLOW_THROUGH)]:
+                code, _, err = self.run_model(name, draft, finish=finish)
+                self.assertEqual(code, 1, err)
+                self.assertIn('finish_reason', err)
+                self.assertNotIn('PRIVATE', err)
+            self.assertEqual(self.run_model('project-handoff', HANDOFF, finish=finish)[0], 0)
+
     def test_rejected_answer_never_replaces_a_good_one(self):
         out_path = self.dir / 'card.md'
         self.run_model('project-handoff', HANDOFF, '--out', str(out_path))
