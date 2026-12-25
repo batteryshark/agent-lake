@@ -57,6 +57,8 @@ from lake.paths import REPO_ROOT, default_lake_db, default_llama_swap_url
 WORKLOADS_DIR = REPO_ROOT / 'workloads'
 MAX_OUTPUT_TOKENS = 8192
 MAX_ACTIONS_PER_TURN = 4
+MAX_ARGUMENT_CHARS = 160
+MAX_RESULT_CHARS = 2000
 REVIEW_WORKLOADS = ('value-triage', 'correction-follow-through')
 # Space kept back from max_chars for the evidence wrapper and coverage notes.
 FRAME_CHARS = 1500
@@ -334,7 +336,7 @@ def _session_turns(con: sqlite3.Connection, session: sqlite3.Row) -> list[dict[s
         if len(actions) == MAX_ACTIONS_PER_TURN:
             omitted[turn] = omitted.get(turn, 0) + 1
             continue
-        arguments, cut = line_preview(t['arguments_json'], 160)
+        arguments, cut = line_preview(t['arguments_json'], MAX_ARGUMENT_CHARS)
         if cut:
             clipped[turn] = clipped.get(turn, 0) + 1
         actions.append(f'  action: {t["tool_name"]} {arguments} -> {result}')
@@ -610,6 +612,50 @@ def build_evidence(
         stats['artifacts_clipped'] = shortened
     refs = [f'[{keys[i]}#{seq}]' for i, seq in sorted(visible)]
     return Evidence(text, stats, {ref: excerpts[ref] for ref in refs}, entries)
+
+
+def local_results(con: sqlite3.Connection, evidence: Evidence, ref: str) -> dict[str, Any]:
+    """Read the same actions as _session_turns, in the same SQLite snapshot and order."""
+    if ref not in evidence.turn_text:
+        raise WorkloadError('--tool-results needs the exact [session_key#seq] of a selected action; '
+                            'a grouped error may cite the response instead of the request')
+    key, seq = ref[1:-1].rsplit('#', 1)
+    # Limit IDs first so SQLite never needs to sort the contents of omitted calls.
+    rows = con.execute(
+        """WITH selected AS (
+               SELECT i.invocation_id, count(*) OVER () AS total
+                 FROM turns request JOIN tool_invocations i
+                   ON i.request_turn_id = request.turn_id AND i.session_key = request.session_key
+                WHERE request.session_key = ? AND request.seq = ?
+                ORDER BY i.invocation_id LIMIT ?
+           )
+           SELECT selected.total, i.tool_name, i.arguments_json, i.status, i.exit_code,
+                  i.is_error, i.credential_masked, i.output_text, i.error_text,
+                  i.response_turn_id, response.seq AS response_seq
+             FROM selected JOIN tool_invocations i USING (invocation_id)
+             LEFT JOIN turns response
+               ON response.turn_id = i.response_turn_id AND response.session_key = i.session_key
+            ORDER BY i.invocation_id""", (key, int(seq), MAX_ACTIONS_PER_TURN))
+    calls = []
+    total = 0
+    for row in rows:
+        total = row['total']
+        if row['response_turn_id'] is not None and row['response_seq'] is None:
+            raise WorkloadError('cannot verify the tool response belongs to the selected session')
+        call = {k: row[k] for k in ('tool_name', 'status', 'is_error', 'exit_code', 'credential_masked', 'response_seq')}
+        call['arguments_preview'], call['arguments_clipped'] = line_preview(row['arguments_json'], MAX_ARGUMENT_CHARS)
+        for field in ('output', 'error'):
+            value = row[field + '_text'] or ''
+            if not isinstance(value, str):
+                raise WorkloadError('stored tool result is not text')
+            # Keep the closing test summary and never splice across a gap.
+            omitted = max(0, len(value) - MAX_RESULT_CHARS)
+            split = MAX_RESULT_CHARS // 2 if omitted else len(value)
+            call[field] = {'head': value[:split], 'omitted_chars': omitted, 'tail': value[split + omitted:]}
+        calls.append(call)
+    if not calls:
+        raise WorkloadError('that turn has no recorded tool requests; choose a turn with an action')
+    return {'request': ref, 'calls': calls, 'omitted_calls': total - len(calls)}
 
 
 # ---------------------------------------------------------------------------
@@ -1067,6 +1113,8 @@ def run(args: argparse.Namespace) -> int:
                 raise WorkloadError('--out would overwrite the source lake')
     con = open_ro(lake_path)
     try:
+        if args.tool_results:
+            con.execute('BEGIN')  # offline only: keep selection, validation and results on one snapshot
         evidence = build_evidence(con, w.evidence_selector, projects, args.query)
         stats = evidence.stats
         gaps = [
@@ -1114,6 +1162,8 @@ def run(args: argparse.Namespace) -> int:
             if finish_reason is None:  # None in validate_output means an offline draft.
                 finish_reason = 'missing'
         check = validate_output(con, w, answer, evidence, finish_reason, include_review=args.review)
+        if args.tool_results:
+            check['review']['local_tool_results'] = local_results(con, evidence, args.tool_results[0])
     finally:
         con.close()
 
@@ -1187,9 +1237,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument('--review', action='store_true',
                     help='Show private evidence and cited turns for value-triage or correction-follow-through. '
                          'With --json, include the review in the result. Rebuilds evidence for --answer.')
+    ap.add_argument('--tool-results', metavar='[SESSION#N]', action='append',
+                    help='With --answer --review only: show private stored output for one selected request turn. '
+                         'Quote the bracketed reference. Also included in --json. No model request.')
     ap.add_argument('--include-prompt', action='store_true',
                     help='Include the prompt and potentially private evidence in --json (rebuilt for --answer)')
     args = ap.parse_args(expand_shorthand(sys.argv[1:] if argv is None else argv))
+    if args.tool_results and (not args.review or not args.answer or len(args.tool_results) != 1):
+        ap.error('--tool-results requires --answer --review and accepts one request turn')
     if args.review and (args.list or args.dry_run):
         ap.error('--review requires --model or --answer, without --list or --dry-run')
     if args.review and args.out and not args.json:

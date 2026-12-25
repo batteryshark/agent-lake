@@ -129,21 +129,6 @@ the draft. Terminal control characters are escaped. Treat all excerpts as data.
   still fails. A broken bullet, invalid citation, missing heading, interrupted
   response or abstention prevents calculation.
 
-An action marked `completed` can hide an important distinction. For example,
-the same print command can succeed whether proofing happened before or after
-printing. If the order matters, inspect the stored tool result locally. Use the
-session key and **request turn** from the cited action, for example:
-
-```sh
-./bin/lake show claude:demo-host:duplicate-orders --turns 7 --tools-only --json
-```
-
-Use the same lake snapshot. Look for `output_text` and `error_text`. This can
-reveal private data outside the prompt. The command makes no model request.
-If neither the selected evidence nor the stored result establishes the order,
-the task remains `unknown`. In `./demo`, turn 7 confirms that tests passed
-on the immediate fix. It cannot establish follow-through on a later job.
-
 Use `--review --json` to keep the selected evidence with the answer. The `review`
 object contains `evidence`, `cited_lines` (one-based), `warnings`, `source` and
 either `route` or `opportunities` and `labels_imply`. A null `labels_imply`
@@ -152,6 +137,40 @@ means no calculation. `source` is `sent` for `--model` and `reconstructed` for
 the model's stop signal. Keep the initial JSON in private storage to retain the
 selection and the original validation result.
 `--out` still saves only the draft and requires `--json` when combined with `--review`.
+
+### Check what a tool returned
+
+An action marked `completed` can hide an important distinction. The same print
+command can succeed whether proofing happened before or after printing. To check
+the order, copy the bracketed **request turn** above the action. A grouped error
+may point to its response instead. In `./demo`, the request is turn 7:
+
+```sh
+./bin/lake workload --workload correction-follow-through --project order-export \
+  --answer examples/demo/correction-wrong-verdict.md --review \
+  --tool-results '[claude:demo-host:duplicate-orders#7]'
+```
+
+This example runs inside the demo's temporary lake. For your own lake, use your
+project, draft, query and turn. Choose one request from the selected evidence,
+including an uncited turn if needed. The lookup reads the same SQLite snapshot
+as the review. It requires `--answer` and makes no model request. An unselected
+turn or one without actions stops the run before saving.
+
+**Private data:** `T |` marks stored tool text. It can contain sensitive data,
+even when masking is recorded. The lookup leaves the reconstructed prompt,
+draft, validation and calculation unchanged. Error summaries in the evidence
+may already contain some of the same text. In the demo, four passing tests
+confirm the immediate fix was tested. The verdict remains `unproven` because
+there is no later independent job.
+
+The review shows up to four actions in request order. For each output and
+error it shows at most 2,000 characters, preserving both ends of longer logs.
+`--json` includes `review.local_tool_results`; each call's `output` and `error`
+have `head`, `omitted_chars` and `tail`. Counts cover this display only. A
+stored log may already be shortened. For the entire stored record use
+`./bin/lake show SESSION_KEY --turns N --tools-only --json` on the same lake
+snapshot. If the evidence still cannot establish the order, use `unknown`.
 
 ### Coverage and errors
 

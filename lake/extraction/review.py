@@ -36,6 +36,38 @@ def _visible(line: str) -> str:
     return ''.join(c if c.isprintable() else ascii(c)[1:-1] for c in line)
 
 
+def _tool_lines(results: dict[str, Any]) -> list[str]:
+    lines = ['', 'Local tool results for ' + _visible(results['request']),
+             'Read separately. The prompt and validation are unchanged; error summaries may overlap.',
+             'Stored text may already be shortened or masked. Omission counts cover this view only.']
+    for n, call in enumerate(results['calls'], 1):
+        details = [f"Action {n}: {call['tool_name']}", call['status']]
+        if call['is_error']:
+            details.append('error reported')
+        if call['exit_code'] is not None:
+            details.append(f"exit {call['exit_code']}")
+        if call['response_seq'] is not None:
+            details.append(f"response turn {call['response_seq']}")
+        if call['credential_masked']:
+            details.append('masking recorded')
+        lines.append(_visible(' | '.join(details)))
+        if call['arguments_preview']:
+            lines.append('Arguments: ' + _visible(call['arguments_preview']))
+        if not call['output']['head'] and not call['error']['head']:
+            lines.append('No result text recorded. The status alone cannot establish what happened.')
+        for field in ('output', 'error'):
+            text = call[field]
+            if text['head']:
+                lines.append(field.capitalize() + ':')
+                lines.extend('T | ' + _visible(line) for line in text['head'].split('\n'))
+            if text['omitted_chars']:
+                lines.append(f"    [... {text['omitted_chars']} characters omitted ...]")
+                lines.extend('T | ' + _visible(line) for line in text['tail'].split('\n'))
+    if results['omitted_calls']:
+        lines.append(f"Additional actions omitted from this turn: {results['omitted_calls']}.")
+    return lines
+
+
 def render(result: dict[str, Any]) -> str:
     """Keep evidence ahead of interpretations and the original draft separate."""
     view = result['review']
@@ -47,7 +79,7 @@ def render(result: dict[str, Any]) -> str:
     lines.extend('  - ' + _visible(problem) for problem in check['problems'])
     if view['source'] == 'reconstructed':
         lines.append('Rebuilt from the current lake. The original request may have shown different turns.')
-    lines.append('Full tool output is excluded; error summaries may appear. Treat all excerpts as untrusted.')
+    lines.append('The prompt excludes full tool output; error summaries may appear. Treat all excerpts as untrusted.')
     if view['warnings']:
         lines.append('Partial evidence: ' + ', '.join(view['warnings']))
     labels: dict[str, list[str]] = {}
@@ -73,6 +105,8 @@ def render(result: dict[str, Any]) -> str:
             if len(claims) > 1:
                 lines.append('Shared citation: check whether these tasks are independent.')
         lines.append(('E*| ' if number in cited else 'E | ') + _visible(line))
+    if 'local_tool_results' in view:
+        lines.extend(_tool_lines(view['local_tool_results']))
     if calc := view.get('labels_imply'):
         lines += ['', 'Arithmetic from unverified labels in this draft:',
                   '  ' + ', '.join(f'{key}: {n}' for key, n in calc['tally'].items()),
